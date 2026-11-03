@@ -62,181 +62,142 @@ def conectar_db_seguro():
 # ==========================================
 
 def limpar_caracteres_excel(valor):
-    """Remove caracteres de controle incompatíveis com células do Excel."""
-    if isinstance(valor, str):
-        return ILLEGAL_CHARACTERS_RE.sub("", valor)
-    return valor
+    """Limpa somente caracteres incompatíveis com XML 1.0 / Excel."""
+    if not isinstance(valor, str):
+        return valor
+    # XML 1.0: TAB, LF, CR e caracteres gráficos permitidos.
+    valor = "".join(
+        ch for ch in valor
+        if ord(ch) in (9, 10, 13)
+        or 0x20 <= ord(ch) <= 0x7E
+        or 0xA0 <= ord(ch) <= 0xD7FF
+        or 0xE000 <= ord(ch) <= 0xFFFD
+        or 0x10000 <= ord(ch) <= 0x10FFFF
+    )
+    return valor[:32767]  # Limite de caracteres por célula do Excel.
+
+
+def escrever_linha_excel(ws, valores):
+    """Grava células sem interpretar descrições recebidas como fórmulas."""
+    from datetime import date, datetime
+    import math
+    import numbers
+
+    linha = ws.max_row + 1
+    for coluna, valor in enumerate(valores, start=1):
+        # Tratar valores nulos (None, NaN, pd.NA, NaT).
+        try:
+            ausente = pd.isna(valor)
+            if isinstance(ausente, (bool, numbers.Integral)) and ausente:
+                valor = None
+        except (TypeError, ValueError):
+            pass
+
+        if valor is None:
+            ws.cell(row=linha, column=coluna, value=None)
+            continue
+
+        if isinstance(valor, str):
+            texto = limpar_caracteres_excel(valor)
+            celula = ws.cell(row=linha, column=coluna, value=texto)
+            # openpyxl trata strings começando com '=' como fórmulas.
+            # Aqui o texto original deve continuar sendo texto.
+            celula.data_type = "s"
+        elif isinstance(valor, numbers.Real):
+            numero = float(valor)
+            ws.cell(row=linha, column=coluna, value=valor if math.isfinite(numero) else None)
+        elif isinstance(valor, (datetime, date, pd.Timestamp)):
+            if getattr(valor, "tzinfo", None) is not None:
+                valor = valor.replace(tzinfo=None)
+            ws.cell(row=linha, column=coluna, value=valor)
+        else:
+            celula = ws.cell(row=linha, column=coluna, value=limpar_caracteres_excel(str(valor)))
+            celula.data_type = "s"
 
 
 def gerar_excel_agrupado(df):
-
-    """Gera um Excel formatado, agrupado por Flash Point, com total e espaçamento."""
+    """Exporta por cliente/FP, com subtotais e XML validado antes do download."""
+    import zipfile
+    from xml.etree import ElementTree
 
     if df.empty:
-
         return io.BytesIO()
-
-
 
     df_sorted = df.copy()
     df_sorted.columns = [limpar_caracteres_excel(str(c)) for c in df_sorted.columns]
-    for coluna in df_sorted.columns:
-        df_sorted[coluna] = df_sorted[coluna].map(limpar_caracteres_excel)
-
     if "Flash Point" in df_sorted.columns:
-
-        df_sorted["Flash Point"] = df_sorted["Flash Point"].fillna("SEM_FP")
-
+        df_sorted["Flash Point"] = df_sorted["Flash Point"].fillna("SEM_FP").astype(str)
         df_sorted = df_sorted.sort_values(by=["Flash Point"])
 
-
-
     wb = Workbook()
-
     ws = wb.active
-
     ws.title = "Faturamento"
-
-
-
-    # Adicionar cabeçalhos
-
     headers = list(df_sorted.columns)
-
-    ws.append(headers)
-
-
-
-    # Estilo dos Cabeçalhos (Fundo Azul, Texto Branco e Negrito)
+    for col_num, header in enumerate(headers, start=1):
+        cell = ws.cell(row=1, column=col_num, value=header)
+        cell.data_type = "s"
 
     header_font = Font(bold=True, color="FFFFFF")
-
     header_fill = PatternFill(start_color="1E88E5", end_color="1E88E5", fill_type="solid")
-
-    for col_num, header in enumerate(headers, 1):
-
+    for col_num, _ in enumerate(headers, 1):
         cell = ws.cell(row=1, column=col_num)
-
         cell.font = header_font
-
         cell.fill = header_fill
-
         cell.alignment = Alignment(horizontal="center")
-
-        ws.column_dimensions[get_column_letter(col_num)].width = 22  # Largura confortável
-
-
+        ws.column_dimensions[get_column_letter(col_num)].width = 22
 
     bold_font = Font(bold=True)
-
-    total_fill = PatternFill(start_color="FFF2CC", end_color="FFF2CC", fill_type="solid") # Fundo amarelo claro
-
-
+    total_fill = PatternFill(start_color="FFF2CC", end_color="FFF2CC", fill_type="solid")
 
     if "Flash Point" in df_sorted.columns:
-
-        for fp, group in df_sorted.groupby("Flash Point"):
-
-            # 1. Insere todas as linhas de serviço do cliente
-
+        for fp, group in df_sorted.groupby("Flash Point", sort=False):
             for _, row in group.iterrows():
-
-                ws.append(row.tolist())
-
-
-
-            # 2. Calcula a soma do valor
-
-            soma = pd.to_numeric(group["Valor"], errors='coerce').sum()
-
-
-
-            # 3. Cria a linha de TOTAL
+                escrever_linha_excel(ws, row.tolist())
 
             row_total = [""] * len(headers)
-
-            if "Flash Point" in headers:
-
-                row_total[headers.index("Flash Point")] = fp
-
-
-
-            # Coloca a palavra TOTAL na Descrição ou Veículo
-
+            row_total[headers.index("Flash Point")] = fp
             if "Descrição" in headers:
-
                 row_total[headers.index("Descrição")] = "TOTAL DO CLIENTE"
-
             elif "Veículo" in headers:
-
                 row_total[headers.index("Veículo")] = "TOTAL DO CLIENTE"
-
-
-
             if "Valor" in headers:
-
-                row_total[headers.index("Valor")] = soma
-
-
-
-            ws.append(row_total)
-
-
-
-            # 4. Aplica estilo na linha de Total
-
+                # Usa a mesma interpretação numérica do restante do sistema.
+                row_total[headers.index("Valor")] = sum(
+                    higienizar_valor_monetario_para_calculo(v) for v in group["Valor"]
+                )
+            escrever_linha_excel(ws, row_total)
             current_row = ws.max_row
-
             for col_num in range(1, len(headers) + 1):
-
                 cell = ws.cell(row=current_row, column=col_num)
-
                 cell.font = bold_font
-
                 cell.fill = total_fill
-
-                if headers[col_num - 1] == "Valor":
-
-                    cell.number_format = '"R$" #,##0.00'
-
-
-
-            # 5. Adiciona linha vazia para separar visualmente do próximo cliente
-
-            ws.append([""] * len(headers))
-
+            escrever_linha_excel(ws, [""] * len(headers))
     else:
-
-        # Fallback de segurança se não houver coluna Flash Point
-
         for _, row in df_sorted.iterrows():
-
-            ws.append(row.tolist())
-
-
-
-    # Formatação de Moeda global para a coluna Valor
+            escrever_linha_excel(ws, row.tolist())
 
     if "Valor" in headers:
-
         val_idx = headers.index("Valor") + 1
-
         for r in range(2, ws.max_row + 1):
+            cell = ws.cell(row=r, column=val_idx)
+            if isinstance(cell.value, (int, float)):
+                cell.number_format = '"R$" #,##0.00'
 
-            if ws.cell(row=r, column=val_idx).value != "":
-
-                ws.cell(row=r, column=val_idx).number_format = '"R$" #,##0.00'
-
-
-
+    ws.freeze_panes = "A2"
+    ws.auto_filter.ref = f"A1:{get_column_letter(len(headers))}1"
     output = io.BytesIO()
-
     wb.save(output)
-
     output.seek(0)
 
+    # Verifica que o ZIP do XLSX e todos os documentos XML são legíveis.
+    with zipfile.ZipFile(output) as pacote:
+        if pacote.testzip() is not None:
+            raise ValueError("Arquivo XLSX com conteúdo ZIP inválido")
+        for nome in pacote.namelist():
+            if nome.endswith((".xml", ".rels")):
+                ElementTree.fromstring(pacote.read(nome))
+    output.seek(0)
     return output
-
 
 
 # ==========================================
