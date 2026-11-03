@@ -1,131 +1,225 @@
+"""Sincronização segura do SQLite com um dataset no Hugging Face.
+
+Requisitos: huggingface_hub, acesso de escrita no dataset e HF_TOKEN.
+Instale em /app/services/hf_sync.py.
+
+IMPORTANTE: a recuperação explícita deve ocorrer com o Streamlit desligado.
+"""
+
+import logging
 import os
-import threading
 import shutil
 import sqlite3
-import logging
+import tempfile
+import threading
+from datetime import datetime, timezone
+from pathlib import Path
+
 from huggingface_hub import HfApi, hf_hub_download, snapshot_download
 
-HF_TOKEN = os.environ.get("HF_TOKEN")
+LOG = logging.getLogger(__name__)
 HF_DATASET_REPO = os.environ.get("HF_DATASET_REPO", "GrizzlyBear25/HyperTork_DB")
-BASE_DIR = os.path.abspath(os.path.dirname(os.path.dirname(__file__)))
-DB_PATH = os.path.join(BASE_DIR, "eeprom_master.db")
+BASE_DIR = Path(__file__).resolve().parent.parent
+DB_PATH = BASE_DIR / "eeprom_master.db"
+_UPLOAD_LOCK = threading.Lock()
+
+
+def _token():
+    # Lê a variável em cada operação, facilitando configuração no runtime.
+    return os.environ.get("HF_TOKEN")
+
 
 def verificar_integridade_banco(caminho):
+    """True somente se o SQLite conseguir ler o banco e confirmar integridade.
+
+    Não tenta inferir validade pela quantidade de bytes ou pelo número de registros:
+    um SQLite vazio pode ser perfeitamente íntegro.
     """
-    Entra no banco de dados para checar se ele tem dados reais.
-    Se for menor que 12KB ou não tiver tabelas, é considerado um 'Banco Fantasma' e deve ser ignorado.
-    """
-    if not os.path.exists(caminho):
+    caminho = Path(caminho)
+    if not caminho.is_file():
         return False
-        
-    if os.path.getsize(caminho) < 12000:
-        return False
-        
     try:
-        conn = sqlite3.connect(caminho, timeout=5)
-        cursor = conn.cursor()
-        
-        # Verifica a estrutura mínima
-        cursor.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table'")
-        if cursor.fetchone()[0] < 3:
-            conn.close()
-            return False
-            
-        # Verifica se há dados na oficina
-        try:
-            cursor.execute("SELECT COUNT(*) FROM montadoras")
-            m_count = cursor.fetchone()[0]
-            cursor.execute("SELECT COUNT(*) FROM os_salvas")
-            os_count = cursor.fetchone()[0]
-        except Exception:
-            m_count, os_count = 0, 0
-            
-        conn.close()
-        
-        if m_count == 0 and os_count == 0:
-            return False # Banco estruturado, mas VAZIO.
-            
-        return True
-    except Exception:
+        # mode=ro não cria um banco inexistente nem altera o arquivo.
+        with sqlite3.connect(f"{caminho.resolve().as_uri()}?mode=ro", uri=True, timeout=10) as conn:
+            resultado = conn.execute("PRAGMA integrity_check").fetchall()
+            return len(resultado) == 1 and resultado[0][0] == "ok"
+    except (sqlite3.Error, OSError, ValueError) as exc:
+        LOG.error("Banco SQLite inválido em %s: %s", caminho, exc)
         return False
+
+
+def _possui_dados_de_negocio(caminho):
+    """Evita substituir na nuvem um banco com esquema mas sem dados de negócio.
+
+    Conserva a proteção da versão original: precisa existir pelo menos uma linha
+    em montadoras ou os_salvas. Ajuste conforme o banco real, se necessário.
+    """
+    try:
+        with sqlite3.connect(f"{Path(caminho).resolve().as_uri()}?mode=ro", uri=True, timeout=10) as conn:
+            tabelas = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            for nome in ("montadoras", "os_salvas"):
+                if nome in tabelas and conn.execute(f'SELECT 1 FROM "{nome}" LIMIT 1').fetchone():
+                    return True
+        return False
+    except sqlite3.Error:
+        return False
+
+
+def _baixar_banco_validado(pasta_temporaria):
+    token = _token()
+    if not token:
+        raise RuntimeError("HF_TOKEN ausente. Não é possível baixar o backup.")
+    origem = hf_hub_download(
+        repo_id=HF_DATASET_REPO,
+        filename="eeprom_master.db",
+        repo_type="dataset",
+        token=token,
+        force_download=True,
+    )
+    destino = Path(pasta_temporaria) / "remoto.db"
+    shutil.copy2(origem, destino)
+    if not verificar_integridade_banco(destino):
+        raise RuntimeError("O backup remoto falhou no PRAGMA integrity_check; arquivo local preservado.")
+    return destino
+
 
 def sincronizar_nuvem_para_local():
-    """
-    Puxa dados da nuvem COM TRAVA INTELIGENTE para ignorar bancos fantasmas do Git.
-    """
-    if not HF_TOKEN:
-        print("[HF Sync] Modo local: HF_TOKEN ausente.")
-        return
+    """Inicialização não destrutiva: só instala backup quando banco não existe.
 
-    repo_id = HF_DATASET_REPO
-    try:
-        # PROTEÇÃO: Se não existir ou for um banco vazio, BAIXA da nuvem a força.
+    Se o SQLite local estiver corrompido, NÃO substitui o arquivo automaticamente.
+    """
+    if DB_PATH.exists():
         if not verificar_integridade_banco(DB_PATH):
-            print("[HF Sync] ⚠️ Banco local ausente ou VAZIO. Forçando download do cofre principal da nuvem...")
+            raise RuntimeError(
+                f"Banco local corrompido em {DB_PATH}. Inicialização interrompida; "
+                "preserve o arquivo e execute a recuperação com o Streamlit parado."
+            )
+        LOG.info("SQLite local íntegro. Download do banco ignorado.")
+    elif _token():
+        with tempfile.TemporaryDirectory(prefix="hf_restore_") as pasta:
+            remoto = _baixar_banco_validado(pasta)
+            # link exclusivo: não sobrescreve arquivo que apareceu enquanto baixávamos.
             try:
-                caminho_tmp_db = hf_hub_download(repo_id=repo_id, filename="eeprom_master.db", repo_type="dataset", token=HF_TOKEN, force_download=True)
-                shutil.copy2(caminho_tmp_db, DB_PATH)
-                print("[HF Sync] ✅ eeprom_master.db original resgatado e aplicado com sucesso!")
-            except Exception as e:
-                print(f"[HF Sync] ❌ Erro ao baixar o banco da nuvem: {e}")
-        else:
-            print("[HF Sync] 🛡️ Banco local com dados detectado. Download bloqueado para proteger suas edições da sessão atual.")
+                os.link(remoto, DB_PATH)
+            except FileExistsError:
+                raise RuntimeError("Um banco local surgiu durante o download; instalação abortada.")
+            except OSError:
+                # Fallback para sistemas sem hardlinks: abertura exclusiva.
+                try:
+                    with open(DB_PATH, "xb") as novo, open(remoto, "rb") as origem:
+                        shutil.copyfileobj(origem, novo)
+                except FileExistsError:
+                    raise RuntimeError("Um banco local surgiu durante o download; instalação abortada.")
+            LOG.info("Banco remoto validado e instalado no diretório local.")
+    else:
+        LOG.info("Sem banco local e sem HF_TOKEN: o init_db pode criar um banco novo.")
+    # Outros arquivos são apenas auxiliares; falhas não inviabilizam o SQLite.
+    _sincronizar_arquivos_auxiliares()
+    return True
 
-        # Sincroniza a Planilha Fp.xlsx
-        try:
-            caminho_tmp_fp = hf_hub_download(repo_id=repo_id, filename="Fp.xlsx", repo_type="dataset", token=HF_TOKEN)
-            shutil.copy2(caminho_tmp_fp, os.path.join(BASE_DIR, "Fp.xlsx"))
-        except Exception: pass
-            
-        # Sincroniza a pasta de Logos
-        try:
-            caminho_tmp_logos = snapshot_download(repo_id=repo_id, repo_type="dataset", allow_patterns="Logos/*", token=HF_TOKEN)
-            pasta_logos_tmp = os.path.join(caminho_tmp_logos, "Logos")
-            pasta_logos_local = os.path.join(BASE_DIR, "Logos")
-            os.makedirs(pasta_logos_local, exist_ok=True)
-            
-            if os.path.exists(pasta_logos_tmp):
-                for arquivo in os.listdir(pasta_logos_tmp):
-                    shutil.copy2(os.path.join(pasta_logos_tmp, arquivo), os.path.join(pasta_logos_local, arquivo))
-        except Exception: pass
 
-    except Exception as e:
-        print(f"[HF Sync] ❌ Falha crítica na inicialização: {e}")
+def _sincronizar_arquivos_auxiliares():
+    token = _token()
+    if not token:
+        return
+    try:
+        fp = hf_hub_download(repo_id=HF_DATASET_REPO, filename="Fp.xlsx", repo_type="dataset", token=token)
+        shutil.copy2(fp, BASE_DIR / "Fp.xlsx")
+    except Exception as exc:
+        LOG.warning("Não foi possível sincronizar Fp.xlsx: %s", exc)
+    try:
+        raiz = snapshot_download(repo_id=HF_DATASET_REPO, repo_type="dataset", allow_patterns="Logos/*", token=token)
+        logos = Path(raiz) / "Logos"
+        if logos.is_dir():
+            (BASE_DIR / "Logos").mkdir(exist_ok=True)
+            for item in logos.iterdir():
+                if item.is_file():
+                    shutil.copy2(item, BASE_DIR / "Logos" / item.name)
+    except Exception as exc:
+        LOG.warning("Não foi possível sincronizar Logos: %s", exc)
+
 
 def executar_backup_sincrono():
-    """
-    Executa o backup completo, MAS TRAVA se o banco local for inválido.
-    """
-    if not HF_TOKEN:
+    """Cria snapshot consistente pelo SQLite Online Backup API e envia a cópia."""
+    if not _token():
         return False, "Token HF_TOKEN ausente."
-
+    if not _UPLOAD_LOCK.acquire(blocking=False):
+        return False, "Outro backup já está em andamento."
     try:
-        # TRAVA DE SEGURANÇA MÁXIMA: NUNCA envia um banco vazio para a nuvem
         if not verificar_integridade_banco(DB_PATH):
-            msg = "Upload bloqueado: O sistema evitou o envio de um banco vazio para a nuvem."
-            print(f"[HF Sync] 🛡️ {msg}")
-            return False, msg
+            return False, "Upload bloqueado: banco local corrompido ou ausente."
+        with tempfile.TemporaryDirectory(prefix="hf_backup_") as pasta:
+            snapshot = Path(pasta) / "eeprom_master.db"
+            with sqlite3.connect(f"{DB_PATH.resolve().as_uri()}?mode=ro", uri=True, timeout=30) as origem:
+                with sqlite3.connect(snapshot, timeout=30) as destino:
+                    origem.backup(destino)
+            if not verificar_integridade_banco(snapshot):
+                return False, "Upload bloqueado: snapshot do SQLite não passou na verificação."
+            if not _possui_dados_de_negocio(snapshot):
+                return False, "Upload bloqueado: snapshot não tem registros em montadoras/os_salvas."
 
-        api = HfApi(token=HF_TOKEN)
-        repo_id = HF_DATASET_REPO
-        
-        api.upload_file(path_or_fileobj=DB_PATH, path_in_repo="eeprom_master.db", repo_id=repo_id, repo_type="dataset")
+            api = HfApi(token=_token())
+            api.upload_file(
+                path_or_fileobj=str(snapshot),
+                path_in_repo="eeprom_master.db",
+                repo_id=HF_DATASET_REPO,
+                repo_type="dataset",
+            )
+            fp = BASE_DIR / "Fp.xlsx"
+            if fp.is_file():
+                api.upload_file(path_or_fileobj=str(fp), path_in_repo="Fp.xlsx", repo_id=HF_DATASET_REPO, repo_type="dataset")
+            logos = BASE_DIR / "Logos"
+            if logos.is_dir() and any(logos.iterdir()):
+                api.upload_folder(folder_path=str(logos), path_in_repo="Logos", repo_id=HF_DATASET_REPO, repo_type="dataset")
+        return True, "Snapshot íntegro enviado ao Hugging Face."
+    except Exception as exc:
+        LOG.exception("Falha no backup para Hugging Face")
+        return False, f"Erro no backup: {exc}"
+    finally:
+        _UPLOAD_LOCK.release()
 
-        caminho_fp = os.path.join(BASE_DIR, "Fp.xlsx")
-        if os.path.exists(caminho_fp):
-            api.upload_file(path_or_fileobj=caminho_fp, path_in_repo="Fp.xlsx", repo_id=repo_id, repo_type="dataset")
 
-        caminho_logos = os.path.join(BASE_DIR, "Logos")
-        if os.path.exists(caminho_logos) and len(os.listdir(caminho_logos)) > 0:
-            api.upload_folder(folder_path=caminho_logos, path_in_repo="Logos", repo_id=repo_id, repo_type="dataset")
+def _backup_worker():
+    sucesso, mensagem = executar_backup_sincrono()
+    if sucesso:
+        LOG.info("%s", mensagem)
+    else:
+        LOG.error("%s", mensagem)
 
-        return True, "Backup concluído com sucesso!"
-    except Exception as e:
-        return False, str(e)
 
 def backup_local_para_nuvem_async():
-    thread = threading.Thread(target=executar_backup_sincrono, daemon=True)
+    """Agenda backup; não significa que o upload já terminou."""
+    thread = threading.Thread(target=_backup_worker, name="hf-sqlite-backup", daemon=True)
     thread.start()
+    return thread
 
-# Alias de compatibilidade
+
 backup_local_para_nuvem = backup_local_para_nuvem_async
+
+
+def restaurar_backup_nuvem(confirmar=False):
+    """Restaura backup validado COM A APLICAÇÃO DESLIGADA.
+
+    Não chamar via botão do Streamlit. A função deve ser executada em processo
+    administrativo exclusivo, sem conexões com o banco. Mantém cópia de segurança
+    do banco antigo e de WAL/SHM quando existentes.
+    """
+    if not confirmar:
+        raise RuntimeError("Restauração exige confirmar=True e Streamlit desligado.")
+    with tempfile.TemporaryDirectory(prefix="hf_recovery_") as pasta:
+        novo = _baixar_banco_validado(pasta)
+        timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
+        seguranca = BASE_DIR / f"recuperacao_anterior_{timestamp}"
+        seguranca.mkdir(parents=True, exist_ok=False)
+        for sufixo in ("", "-wal", "-shm"):
+            caminho = Path(str(DB_PATH) + sufixo)
+            if caminho.exists():
+                shutil.copy2(caminho, seguranca / caminho.name)
+        # A aplicação precisa estar parada. Remove WAL/SHM antigos, depois instala DB.
+        # Não misturar o WAL antigo com o banco restaurado.
+        for sufixo in ("-wal", "-shm"):
+            caminho = Path(str(DB_PATH) + sufixo)
+            if caminho.exists():
+                caminho.unlink()
+        os.replace(novo, DB_PATH)
+        return f"Banco restaurado e validado. Arquivos anteriores preservados em: {seguranca}"

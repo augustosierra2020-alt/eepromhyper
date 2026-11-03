@@ -14,7 +14,12 @@ st.set_page_config(
 
 # Importação do Banco de Dados e Serviços
 from core.db import init_db
-from services.hf_sync import sincronizar_nuvem_para_local, backup_local_para_nuvem_async
+from services.hf_sync import (
+    sincronizar_nuvem_para_local,
+    executar_backup_sincrono,
+    verificar_integridade_banco,
+    DB_PATH,
+)
 
 # Importação dos Módulos / Telas (Views)
 from views.home import render_home
@@ -156,14 +161,15 @@ st.markdown("""
 # ==========================================
 if "startup_ok" not in st.session_state:
     try:
-        # Tenta puxar a nuvem de forma explícita
+        # O sincronizador só baixa quando não há arquivo local.
+        # Se o banco existente estiver corrompido, não sobrescreve.
         sincronizar_nuvem_para_local()
-    except Exception as e:
-        st.error(f"⚠️ Atenção: Não foi possível conectar ao backup da nuvem. Detalhes: {e}")
-        
-    try:
-        # Garante a criação de tabelas apenas se elas não existirem
+        if DB_PATH.exists() and not verificar_integridade_banco(DB_PATH):
+            raise RuntimeError("Banco local corrompido. Preserve o arquivo e faça uma recuperação offline.")
         init_db()
+        # Verificação final, depois da criação de tabelas.
+        if not verificar_integridade_banco(DB_PATH):
+            raise RuntimeError("A verificação de integridade do SQLite falhou.")
         st.session_state.startup_ok = True
         st.session_state.app_mode = "HOME"
         st.session_state.adm_logged_in = False
@@ -171,7 +177,9 @@ if "startup_ok" not in st.session_state:
             {"role": "assistant", "content": "Oi, eu sou o Chip! O sistema foi inicializado. Como posso ajudar na oficina hoje?"}
         ]
     except Exception as e:
-        st.error(f"⚠️ Erro ao preparar banco de dados local: {e}")
+        st.error(f"⚠️ Inicialização bloqueada para proteger seus dados: {e}")
+        st.info("Pare o aplicativo, guarde cópia de eeprom_master.db e use a recuperação offline validada.")
+        st.stop()
 
 # Variáveis Globais de Controle de Sessão
 if 'montadora_selecionada' not in st.session_state: st.session_state.montadora_selecionada = ""
@@ -247,22 +255,18 @@ if st.sidebar.button("🔑 Adm Room", use_container_width=True):
 st.sidebar.markdown("---")
 st.sidebar.caption("☁️ **Controle Manual da Nuvem**")
 if st.sidebar.button("⬇️ Restaurar Backup", use_container_width=True):
-    with st.spinner("Puxando histórico da nuvem..."):
-        try:
-            sincronizar_nuvem_para_local()
-            st.toast("✅ Banco de dados restaurado com sucesso!", icon="☁️")
-            time.sleep(1)
-            st.rerun()
-        except Exception as e:
-            st.sidebar.error(f"Erro: {e}")
+    st.sidebar.warning(
+        "Por segurança, a restauração do SQLite só pode ocorrer com o Streamlit desligado. "
+        "Execute no terminal: python restaurar_hf_seguro.py --confirmar"
+    )
 
 if st.sidebar.button("⬆️ Forçar Envio", use_container_width=True):
-    with st.spinner("Enviando histórico atual..."):
-        try:
-            backup_local_para_nuvem_async()
-            st.toast("✅ Banco de dados enviado para a nuvem!", icon="🚀")
-        except Exception as e:
-            st.sidebar.error(f"Erro: {e}")
+    with st.spinner("Criando snapshot consistente e enviando à nuvem..."):
+        sucesso, mensagem = executar_backup_sincrono()
+        if sucesso:
+            st.sidebar.success(mensagem)
+        else:
+            st.sidebar.error(mensagem)
 
 # ==========================================
 # 5. ROTEADOR DE INTERFACES (VIEWS MODULARES)
