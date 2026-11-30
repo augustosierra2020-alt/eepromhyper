@@ -15,6 +15,7 @@ import sqlite3
 from datetime import datetime
 
 from services.hf_sync import backup_local_para_nuvem_async
+from views.cadastro_clientes import migrar_clientes, buscar_cliente, render_cadastro_clientes
 
 from docx import Document
 
@@ -380,11 +381,12 @@ def render_gestao_os():
 
 
 
-    aba1, aba2, aba3_mensal, aba3_geral, aba4 = st.tabs([
+    aba1, aba2, aba_cadastro, aba3_mensal, aba3_geral, aba4 = st.tabs([
 
         "📋 Processamento", 
 
-        "📄 Gerar OS", 
+        "📄 Gerar OS",
+        "👥 Cadastro de Clientes", 
 
         "📅 Histórico Mensal", 
 
@@ -400,6 +402,7 @@ def render_gestao_os():
 
     try:
 
+        migrar_clientes(conn)
         cursor = conn.cursor()
 
 
@@ -575,7 +578,11 @@ def render_gestao_os():
 
                 bloco = df_base[df_base["Flash Point"] == fp_sel]
 
-                cliente_in = st.text_input("Nome do Cliente Responsável:", value=str(bloco.iloc[0].get("Cliente", f"Parceiro {fp_sel}")))
+                cadastro = buscar_cliente(conn, fp_sel)
+                nome_padrao = (cadastro or {}).get("nome") or str(bloco.iloc[0].get("Cliente", f"Parceiro {fp_sel}"))
+                cliente_in = st.text_input("Nome do Cliente Responsável:", value=nome_padrao, key=f"os_nome_{fp_sel}")
+                cidade_in = st.text_input("Cidade:", value=(cadastro or {}).get("cidade", ""), key=f"os_cidade_{fp_sel}")
+                contato_in = st.text_input("Contato:", value=(cadastro or {}).get("contato", ""), key=f"os_contato_{fp_sel}")
 
 
 
@@ -595,7 +602,7 @@ def render_gestao_os():
 
                 if st.button("🚀 Preencher e Gerar Documento de OS", use_container_width=True):
 
-                    buffer_docx = modificar_modelo_docx(modelo_word.read(), fp_sel, cliente_in, "Sede Técnica", "Contato Central", df_ed.to_dict(orient="records"), soma_total)
+                    buffer_docx = modificar_modelo_docx(modelo_word.getvalue(), fp_sel, cliente_in, cidade_in, contato_in, df_ed.to_dict(orient="records"), soma_total)
 
                     st.session_state.docx_atual_buffer = buffer_docx.getvalue()
 
@@ -648,6 +655,9 @@ def render_gestao_os():
         # ABA 3: PASTAS DIGITAIS DOS CLIENTES (VISÃO MENSAL)
 
         # ====================================================
+
+        with aba_cadastro:
+            render_cadastro_clientes(conn)
 
         with aba3_mensal:
 
