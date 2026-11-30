@@ -11,6 +11,7 @@ import re
 import time
 
 import sqlite3
+import unicodedata
 
 from datetime import datetime
 
@@ -206,6 +207,43 @@ def gerar_excel_agrupado(df):
 
 # ==========================================
 
+# Identificadores aceitos na coluna Tipo, inclusive sufixos numéricos da família MD1.
+SISTEMA_TARIFA_FP = re.compile(
+    r"(?<![A-Z0-9])(?:MCM[ ._-]*2[ ._-]*1|MD[ ._-]*1[ ._-]*C[SE](?:[ ._-]*[0-9]+)?|EMS[ ._-]*10)(?![A-Z0-9])",
+    re.I,
+)
+STAGE_2 = re.compile(r"(?<![A-Z0-9])S[ ._-]*T[ ._-]*(?:A[ ._-]*)?G[ ._-]*(?:E[ ._-]*)?2(?![A-Z0-9])", re.I)
+MOD_OFF_FP = re.compile(r"(?<![A-Z0-9])(?:MOD|OFF|MODOFF|ST(?:AG(?:E)?|G)[ ._-]*1)(?![A-Z0-9])", re.I)
+
+
+def ano_modelo_fp(valor):
+    # Aceita ano numérico de Excel e pares fabricação/modelo, como 2023/24.
+    match = re.fullmatch(r"((?:19|20)\d{2})(?:[.,]0+|\s*/\s*((?:19|20)\d{2}|\d{2}))?", str(valor).strip())
+    if not match:
+        return None
+    ano, modelo = match.groups()
+    if modelo and len(modelo) == 2:
+        seguinte = int(ano) + 1
+        return seguinte if seguinte % 100 == int(modelo) else int(ano[:2] + modelo)
+    return int(modelo or ano)
+
+
+def aplica_tarifa_fp(linha):
+    anos_modelo = []
+    anos = []
+    for coluna, valor in linha.items():
+        nome = unicodedata.normalize("NFKD", str(coluna).lower())
+        nome = re.sub(r"[^a-z0-9]", "", nome)
+        if nome == "tipo" and SISTEMA_TARIFA_FP.search(str(valor)):
+            return True
+        if nome in {"anomodelo", "anodomodelo", "anofabricacaomodelo", "anofabmod", "anomod"}:
+            anos_modelo.append(ano_modelo_fp(valor))
+        elif nome in {"ano", "anoveiculo", "anodoveiculo"}:
+            anos.append(ano_modelo_fp(valor))
+    modelos_validos = [ano for ano in anos_modelo if ano is not None]
+    return any(ano is not None and ano > 2023 for ano in (modelos_validos or anos))
+
+
 def calcular_valor_inicial(linha):
 
     descricao = str(linha.get("Nome arquivo", linha.get("Descrição", ""))).upper().strip()
@@ -217,6 +255,12 @@ def calcular_valor_inicial(linha):
     if "TOTAL" in descricao or "TOTAL" in veiculo: return 0.0
 
 
+
+    if aplica_tarifa_fp(linha):
+        if STAGE_2.search(descricao):
+            return 1600
+        if MOD_OFF_FP.search(descricao):
+            return 1200
 
     eh_especial = any(fab in veiculo for fab in ["NEW HOLLAND", "VALTRA", "CASE", "MASSEY", "CLAAS", "DEERE", "FENDT", "JACTO", "VOLVO CE"]) and "VOLVO TRUCK" not in veiculo
 
@@ -238,9 +282,12 @@ def calcular_valor_inicial(linha):
 
 
 
-def limpar_descricao_os(desc):
+def limpar_descricao_os(desc, tarifa_fp=False):
 
     desc = str(desc).upper().strip()
+
+    if tarifa_fp and STAGE_2.search(desc):
+        return "STAG 2"
 
     match = re.search(r'P\s*0?\s*420', desc)
 
@@ -581,7 +628,10 @@ def render_gestao_os():
 
                 df_prev = bloco.copy()
 
-                if "Descrição" in df_prev.columns: df_prev["Descrição"] = df_prev["Descrição"].apply(limpar_descricao_os)
+                if "Descrição" in df_prev.columns:
+                    df_prev["Descrição"] = df_prev.apply(
+                        lambda linha: limpar_descricao_os(linha["Descrição"], aplica_tarifa_fp(linha)), axis=1
+                    )
 
                 df_ed = st.data_editor(df_prev, num_rows="dynamic", use_container_width=True)
 
