@@ -221,7 +221,8 @@ def _eh_off(descricao):
     # FPF costuma anexar sufixos à sigla OFF: OFFbrs, OFFdpf, OFFF.
     return bool(re.search(
         r"(?<![A-Z0-9])OFF(?=$|[^A-Z0-9]|BRS\b|DPF\b|WEB\b|F\b)"
-        r"|(?<![A-Z0-9])(?:CAT|SCR|EGR|DPF|ARLA)OFF(?=$|[^A-Z0-9])",
+        r"|(?<![A-Z0-9])(?:CAT|SCR|EGR|DPF|ARLA)OFF(?=$|[^A-Z0-9])"
+        r"|(?<=420)OFF(?=$|[^A-Z0-9]|BRS\b|DPF\b)",
         descricao))
 
 
@@ -291,7 +292,7 @@ def _id_arquivo_normalizado(valor):
     return re.sub(r"\s+", " ", texto)
 
 
-def consolidar_cobrancas_por_arquivo(df):
+def consolidar_cobrancas_por_arquivo(df, decisoes=None):
     """Uma cobrança por FP + Arquivo ID, pelo maior valor; desempate por data."""
     for coluna in ("Nº Mapa", "Flash Point", "Descrição"):
         if coluna not in df.columns:
@@ -314,11 +315,18 @@ def consolidar_cobrancas_por_arquivo(df):
     classificados = base.apply(classificar_servico, axis=1)
     base["_preco"] = classificados.map(lambda x: x[0])
     base["_tipo"] = classificados.map(lambda x: x[1])
+    decisoes = decisoes or {}
+    for pos, preco in decisoes.items():
+        pos = int(pos)
+        if 0 <= pos < len(base) and pd.isna(base.at[pos, "_preco"]):
+            base.at[pos, "_preco"] = float(preco)
+            base.at[pos, "_tipo"] = "VALOR MANUAL" if float(preco) > 0 else "ISENTO MANUAL"
     pendentes = base.loc[base["_preco"].isna()].copy()
+    pendentes["Linha importada"] = pendentes["_posicao"] + 2
     # Inclui todo registro não identificado na conferência, ainda que o ID tenha
     # outro serviço reconhecido (o operador pode descobrir um preço maior).
     colunas_pendentes = [c for c in
-        ["Flash Point", "Nº Mapa", "Cliente", "Veículo", "Descrição", "Data", "_tipo"]
+        ["Linha importada", "Flash Point", "Nº Mapa", "Cliente", "Veículo", "Descrição", "Data", "_tipo"]
         if c in pendentes.columns]
     pendentes = pendentes[colunas_pendentes].rename(columns={"_tipo": "Situação"})
 
@@ -576,13 +584,43 @@ def render_gestao_os():
                         df_filtrado, auditoria_duplicados, ids_pendentes, pendencias = consolidar_cobrancas_por_arquivo(df)
 
                         if not pendencias.empty:
-                            st.error(f"⚠️ {len(pendencias)} linha(s) sem serviço/preço reconhecido. Nenhuma foi descartada da conferência.")
-                            with st.expander("🔎 Pendências de cobrança — revisar antes de arquivar", expanded=True):
-                                st.dataframe(pendencias, use_container_width=True, hide_index=True)
-                                st.download_button("📥 Baixar pendências (CSV)",
-                                    data=pendencias.to_csv(index=False, sep=";").encode("utf-8-sig"),
-                                    file_name="FPF_pendencias_de_cobranca.csv", mime="text/csv")
-
+                            st.warning(f"⚠️ {len(pendencias)} linha(s) exigem revisão: descrições não determinam uma cobrança segura.")
+                            with st.expander("🔎 Conferência manual dos serviços não reconhecidos", expanded=True):
+                                st.caption("Escolha Cobrar e informe um valor, ou Sem cobrança para isentar. Enquanto houver pendências, o arquivamento fica bloqueado.")
+                                editor_base = pendencias.copy()
+                                editor_base["Decisão"] = "Pendente"
+                                editor_base["Valor manual (R$)"] = 0.0
+                                editor = st.data_editor(
+                                    editor_base,
+                                    hide_index=True,
+                                    use_container_width=True,
+                                    num_rows="fixed",
+                                    disabled=list(pendencias.columns),
+                                    column_config={
+                                        "Decisão": st.column_config.SelectboxColumn(
+                                            "Decisão", options=["Pendente", "Cobrar", "Sem cobrança"], required=True),
+                                        "Valor manual (R$)": st.column_config.NumberColumn(
+                                            "Valor manual (R$)", min_value=0.0, step=50.0, format="R$ %.2f")
+                                    },
+                                    key="editor_pendencias_fp",
+                                )
+                                decisoes = {}
+                                for _, registro in editor.iterrows():
+                                    pos = int(registro["Linha importada"]) - 2
+                                    decisao = registro["Decisão"]
+                                    valor = higienizar_valor_monetario_para_calculo(registro["Valor manual (R$)"])
+                                    if decisao == "Sem cobrança":
+                                        decisoes[pos] = 0.0
+                                    elif decisao == "Cobrar" and valor > 0:
+                                        decisoes[pos] = valor
+                                if decisoes:
+                                    df_filtrado, auditoria_duplicados, ids_pendentes, pendencias = consolidar_cobrancas_por_arquivo(df, decisoes)
+                                st.caption(f"Pendentes após revisão: {len(pendencias)}")
+                                if not pendencias.empty:
+                                    st.download_button(
+                                        "📥 Baixar pendências (CSV)",
+                                        data=pendencias.to_csv(index=False, sep=";").encode("utf-8-sig"),
+                                        file_name="FPF_pendencias_de_cobranca.csv", mime="text/csv")
                         if ids_pendentes:
                             st.warning(f"{ids_pendentes} linha(s) sem FP ou Nº Mapa: não foram mescladas automaticamente. Confira antes de arquivar.")
                         if not auditoria_duplicados.empty:
