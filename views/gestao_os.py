@@ -11,6 +11,7 @@ import re
 import time
 
 import sqlite3
+import unicodedata
 
 from datetime import datetime
 
@@ -207,6 +208,43 @@ def gerar_excel_agrupado(df):
 
 # ==========================================
 
+# Identificadores aceitos na coluna Tipo, inclusive sufixos numéricos da família MD1.
+SISTEMA_TARIFA_FP = re.compile(
+    r"(?<![A-Z0-9])(?:MCM[ ._-]*2[ ._-]*1|MD[ ._-]*1[ ._-]*C[SE](?:[ ._-]*[0-9]+)?|EMS[ ._-]*10)(?![A-Z0-9])",
+    re.I,
+)
+STAGE_2 = re.compile(r"(?<![A-Z0-9])S[ ._-]*T[ ._-]*(?:A[ ._-]*)?G[ ._-]*(?:E[ ._-]*)?2(?![A-Z0-9])", re.I)
+MOD_OFF_FP = re.compile(r"(?<![A-Z0-9])(?:MOD|OFF|MODOFF|ST(?:AG(?:E)?|G)[ ._-]*1)(?![A-Z0-9])", re.I)
+
+
+def ano_modelo_fp(valor):
+    # Aceita ano numérico de Excel e pares fabricação/modelo, como 2023/24.
+    match = re.fullmatch(r"((?:19|20)\d{2})(?:[.,]0+|\s*/\s*((?:19|20)\d{2}|\d{2}))?", str(valor).strip())
+    if not match:
+        return None
+    ano, modelo = match.groups()
+    if modelo and len(modelo) == 2:
+        seguinte = int(ano) + 1
+        return seguinte if seguinte % 100 == int(modelo) else int(ano[:2] + modelo)
+    return int(modelo or ano)
+
+
+def aplica_tarifa_fp(linha):
+    anos_modelo = []
+    anos = []
+    for coluna, valor in linha.items():
+        nome = unicodedata.normalize("NFKD", str(coluna).lower())
+        nome = re.sub(r"[^a-z0-9]", "", nome)
+        if nome == "tipo" and SISTEMA_TARIFA_FP.search(str(valor)):
+            return True
+        if nome in {"anomodelo", "anodomodelo", "anofabricacaomodelo", "anofabmod", "anomod"}:
+            anos_modelo.append(ano_modelo_fp(valor))
+        elif nome in {"ano", "anoveiculo", "anodoveiculo"}:
+            anos.append(ano_modelo_fp(valor))
+    modelos_validos = [ano for ano in anos_modelo if ano is not None]
+    return any(ano is not None and ano > 2023 for ano in (modelos_validos or anos))
+
+
 def _texto(valor):
     if valor is None or (not isinstance(valor, str) and pd.isna(valor)):
         return ""
@@ -262,6 +300,14 @@ def classificar_servico(linha):
     if mod or off:
         valores.append((700.0 if especial else 350.0,
                         "MOD" if mod else "OFF"))
+
+    # Regra especial vigente na main: sistemas selecionados na coluna Tipo
+    # e/ou ano modelo superior a 2023. Não soma serviços; maior valor vence.
+    if aplica_tarifa_fp(linha):
+        if stage2:
+            valores.append((1600.0, "STAG 2 - TARIFA FP"))
+        if mod or off:
+            valores.append((1200.0, "MOD/OFF - TARIFA FP"))
 
     if valores:
         valor, tipo = max(valores, key=lambda x: x[0])
