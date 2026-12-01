@@ -16,6 +16,7 @@ import unicodedata
 from datetime import datetime
 
 from services.hf_sync import backup_local_para_nuvem_async
+from views.cadastro_clientes import migrar_clientes, buscar_cliente, render_cadastro_clientes
 
 from docx import Document
 
@@ -244,50 +245,170 @@ def aplica_tarifa_fp(linha):
     return any(ano is not None and ano > 2023 for ano in (modelos_validos or anos))
 
 
-def calcular_valor_inicial(linha):
-
-    descricao = str(linha.get("Nome arquivo", linha.get("Descrição", ""))).upper().strip()
-
-    veiculo = str(linha.get("Fabricante", linha.get("Veículo", ""))).upper().strip()
-
+def _texto(valor):
+    if valor is None or (not isinstance(valor, str) and pd.isna(valor)):
+        return ""
+    return str(valor).upper().strip()
 
 
-    if "TOTAL" in descricao or "TOTAL" in veiculo: return 0.0
+def _eh_stage2(descricao):
+    return bool(re.search(r"(?<![A-Z0-9])(?:STAGE|STAG|STG|STA)\s*[-_]?\s*2(?![0-9])", descricao))
 
 
+def _eh_off(descricao):
+    # FPF costuma anexar sufixos à sigla OFF: OFFbrs, OFFdpf, OFFF.
+    return bool(re.search(
+        r"(?<![A-Z0-9])OFF(?=$|[^A-Z0-9]|BRS\b|DPF\b|WEB\b|F\b)"
+        r"|(?<![A-Z0-9])(?:CAT|SCR|EGR|DPF|ARLA)OFF(?=$|[^A-Z0-9])"
+        r"|(?<=420)OFF(?=$|[^A-Z0-9]|BRS\b|DPF\b)",
+        descricao))
 
+
+def _eh_mod(descricao):
+    return bool(re.search(
+        r"(?<![A-Z0-9])(?:MOD|STG\s*1|STAGE\s*1)(?![A-Z0-9])",
+        descricao))
+
+
+def _eh_p0420(descricao):
+    return bool(re.search(r"(?<![A-Z0-9])P\s*0?\s*420(?![0-9])", descricao))
+
+
+def classificar_servico(linha):
+    """Retorna (valor ou None, status). Nunca infere preços de serviços desconhecidos."""
+    descricao = _texto(linha.get("Descrição", linha.get("Nome arquivo", "")))
+    veiculo = _texto(linha.get("Veículo", linha.get("Fabricante", "")))
+
+    if re.fullmatch(r"(?:TOTAL|SUBTOTAL)(?:\s+.*)?", descricao):
+        return 0.0, "TOTAL"
+    especial = any(f in veiculo for f in (
+        "NEW HOLLAND", "VALTRA", "CASE", "MASSEY", "CLAAS",
+        "DEERE", "FENDT", "JACTO", "VOLVO CE"
+    )) and "VOLVO TRUCK" not in veiculo
+
+    p420 = _eh_p0420(descricao)
+    mod = _eh_mod(descricao)
+    off = _eh_off(descricao)
+    stage2 = _eh_stage2(descricao)
+    valores = []
+    if p420:
+        valores.append((200.0, "P0420"))
+    if mod and p420:
+        valores.append((1400.0 if especial else 650.0, "MOD + P0420"))
+    if stage2:
+        valores.append((1400.0 if especial else 650.0, "STAG 2"))
+    if mod or off:
+        valores.append((700.0 if especial else 350.0,
+                        "MOD" if mod else "OFF"))
+
+    # Regra especial vigente na main: sistemas selecionados na coluna Tipo
+    # e/ou ano modelo superior a 2023. Não soma serviços; maior valor vence.
     if aplica_tarifa_fp(linha):
-        if STAGE_2.search(descricao):
-            return 1600
-        if MOD_OFF_FP.search(descricao):
-            return 1200
+        if stage2:
+            valores.append((1600.0, "STAG 2 - TARIFA FP"))
+        if mod or off:
+            valores.append((1200.0, "MOD/OFF - TARIFA FP"))
 
-    eh_especial = any(fab in veiculo for fab in ["NEW HOLLAND", "VALTRA", "CASE", "MASSEY", "CLAAS", "DEERE", "FENDT", "JACTO", "VOLVO CE"]) and "VOLVO TRUCK" not in veiculo
+    if valores:
+        valor, tipo = max(valores, key=lambda x: x[0])
+        return valor, tipo
 
-    has_p420 = bool(re.search(r'P\s*0?\s*420', descricao))
+    if re.search(r"(?<![A-Z0-9])(?:ORI|ORIGINAL)(?![A-Z0-9])", descricao):
+        return 0.0, "ORI (não cobrado)"
+    if re.search(r"(?<![A-Z0-9])(?:NO COBRE|NÃO COBRE)(?![A-Z0-9])", descricao):
+        return 0.0, "SEM COBRANÇA (confirmar)"
 
-
-
-    if "MOD" in descricao and has_p420: return 1400 if eh_especial else 650
-
-    if has_p420: return 200
-
-    if re.search(r'S\s*T\s*A\s*G\s*E\s*2', descricao): return 1400 if eh_especial else 650
-
-    elif "MOD" in descricao or "OFF" in descricao: return 700 if eh_especial else 350
-
+    # Se houver Valor preenchido na planilha, preserve-o para análise manual.
+    # Não inventa preço para DTC, testes, arquivos desconhecidos etc.
+    return None, "REVISÃO MANUAL"
 
 
-    return linha.get("Valor", None) if pd.notna(linha.get("Valor", None)) and str(linha.get("Valor", None)).strip() != "" else None
+def calcular_valor_inicial(linha):
+    return classificar_servico(linha)[0]
 
 
+def _id_arquivo_normalizado(valor):
+    if valor is None or pd.isna(valor):
+        return ""
+    if isinstance(valor, float) and valor.is_integer():
+        return str(int(valor))
+    texto = str(valor).strip().upper()
+    if re.fullmatch(r"\d+\.0+", texto):
+        texto = texto.split(".")[0]
+    return re.sub(r"\s+", " ", texto)
 
-def limpar_descricao_os(desc, tarifa_fp=False):
+
+def consolidar_cobrancas_por_arquivo(df, decisoes=None):
+    """Uma cobrança por FP + Arquivo ID, pelo maior valor; desempate por data."""
+    for coluna in ("Nº Mapa", "Flash Point", "Descrição"):
+        if coluna not in df.columns:
+            raise ValueError(f"Coluna obrigatória ausente: {coluna}. Confira o cabeçalho da planilha FP.")
+
+    base = df.copy().reset_index(drop=True)
+    base["_posicao"] = range(len(base))
+    base["_fp"] = base["Flash Point"].map(_id_arquivo_normalizado)
+    base["_id"] = base["Nº Mapa"].map(_id_arquivo_normalizado)
+    sem_id = base["_fp"].eq("") | base["_id"].eq("")
+    base["_chave"] = [
+        ("SEM_ID", i) if vazio else ("ARQUIVO", fp, arq)
+        for i, (vazio, fp, arq) in enumerate(zip(sem_id, base["_fp"], base["_id"]))
+    ]
+    if "Data" in base:
+        base["_data"] = pd.to_datetime(base["Data"], format="%d/%m/%Y %H:%M", errors="coerce")
+    else:
+        base["_data"] = pd.NaT
+
+    classificados = base.apply(classificar_servico, axis=1)
+    base["_preco"] = classificados.map(lambda x: x[0])
+    base["_tipo"] = classificados.map(lambda x: x[1])
+    decisoes = decisoes or {}
+    for pos, preco in decisoes.items():
+        pos = int(pos)
+        if 0 <= pos < len(base) and pd.isna(base.at[pos, "_preco"]):
+            base.at[pos, "_preco"] = float(preco)
+            base.at[pos, "_tipo"] = "VALOR MANUAL" if float(preco) > 0 else "ISENTO MANUAL"
+    pendentes = base.loc[base["_preco"].isna()].copy()
+    pendentes["Linha importada"] = pendentes["_posicao"] + 2
+    # Inclui todo registro não identificado na conferência, ainda que o ID tenha
+    # outro serviço reconhecido (o operador pode descobrir um preço maior).
+    colunas_pendentes = [c for c in
+        ["Linha importada", "Flash Point", "Nº Mapa", "Cliente", "Veículo", "Descrição", "Data", "_tipo"]
+        if c in pendentes.columns]
+    pendentes = pendentes[colunas_pendentes].rename(columns={"_tipo": "Situação"})
+
+    validos = base.loc[base["_preco"].notna()].copy()
+    validos["_preco"] = validos["_preco"].astype(float)
+    # Para mesmo valor, o envio mais recente vence; sem data válida,
+    # desempata pela ordem de importação.
+    ordenado = validos.sort_values(
+        ["_preco", "_data", "_posicao"], kind="stable", na_position="first"
+    )
+    eleitos = ordenado.drop_duplicates(subset="_chave", keep="last")
+    eleitos = eleitos.loc[eleitos["_preco"] > 0].sort_values("_posicao")
+    eleitos["Valor"] = eleitos["_preco"]
+    auditoria = []
+    for chave, grupo in base.groupby("_chave", sort=False):
+        if len(grupo) < 2:
+            continue
+        possiveis = ordenado.loc[ordenado["_chave"] == chave]
+        if possiveis.empty:
+            continue
+        escolha = possiveis.iloc[-1]
+        auditoria.append({
+            "Flash Point": escolha["Flash Point"],
+            "Nº Mapa": escolha["Nº Mapa"],
+            "Ocorrências": len(grupo),
+            "Serviço cobrado": escolha["Descrição"],
+            "Valor cobrado": float(escolha["_preco"]),
+            "Registros sem classificação": int(grupo["_preco"].isna().sum())
+        })
+    internas = ["_posicao", "_fp", "_id", "_chave", "_data", "_preco", "_tipo"]
+    return eleitos.drop(columns=internas), pd.DataFrame(auditoria), int(sem_id.sum()), pendentes
+
+
+def limpar_descricao_os(desc):
 
     desc = str(desc).upper().strip()
-
-    if tarifa_fp and STAGE_2.search(desc):
-        return "STAG 2"
 
     match = re.search(r'P\s*0?\s*420', desc)
 
@@ -295,7 +416,7 @@ def limpar_descricao_os(desc, tarifa_fp=False):
 
         return f"MOD OFF {match.group(0).replace(' ', '')}" if "MOD" in desc and "OFF" in desc else f"MOD {match.group(0).replace(' ', '')}" if "MOD" in desc else f"OFF {match.group(0).replace(' ', '')}" if "OFF" in desc else match.group(0).replace(" ", "")
 
-    if re.search(r'S\s*T\s*A\s*G\s*E\s*2', desc): return "STAG 2"
+    if _eh_stage2(desc): return "STAG 2"
 
     return "MOD" if "MOD" in desc else "OFF" if "OFF" in desc else desc
 
@@ -427,11 +548,12 @@ def render_gestao_os():
 
 
 
-    aba1, aba2, aba3_mensal, aba3_geral, aba4 = st.tabs([
+    aba1, aba2, aba_cadastro, aba3_mensal, aba3_geral, aba4 = st.tabs([
 
         "📋 Processamento", 
 
-        "📄 Gerar OS", 
+        "📄 Gerar OS",
+        "👥 Cadastro de Clientes", 
 
         "📅 Histórico Mensal", 
 
@@ -447,6 +569,7 @@ def render_gestao_os():
 
     try:
 
+        migrar_clientes(conn)
         cursor = conn.cursor()
 
 
@@ -504,15 +627,52 @@ def render_gestao_os():
 
                         df = pd.concat(dfs, ignore_index=True)
 
-                        df = df[~df.apply(lambda row: row.astype(str).str.contains('TOTAL', case=False).any(), axis=1)]
+                        df_filtrado, auditoria_duplicados, ids_pendentes, pendencias = consolidar_cobrancas_por_arquivo(df)
 
-
-
-                        df_filtrado = df.copy()
-
-                        df_filtrado["Valor"] = df_filtrado.apply(calcular_valor_inicial, axis=1)
-
-                        df_filtrado = df_filtrado[df_filtrado["Valor"] > 0]
+                        if not pendencias.empty:
+                            st.warning(f"⚠️ {len(pendencias)} linha(s) exigem revisão: descrições não determinam uma cobrança segura.")
+                            with st.expander("🔎 Conferência manual dos serviços não reconhecidos", expanded=True):
+                                st.caption("Escolha Cobrar e informe um valor, ou Sem cobrança para isentar. Enquanto houver pendências, o arquivamento fica bloqueado.")
+                                editor_base = pendencias.copy()
+                                editor_base["Decisão"] = "Pendente"
+                                editor_base["Valor manual (R$)"] = 0.0
+                                editor = st.data_editor(
+                                    editor_base,
+                                    hide_index=True,
+                                    use_container_width=True,
+                                    num_rows="fixed",
+                                    disabled=list(pendencias.columns),
+                                    column_config={
+                                        "Decisão": st.column_config.SelectboxColumn(
+                                            "Decisão", options=["Pendente", "Cobrar", "Sem cobrança"], required=True),
+                                        "Valor manual (R$)": st.column_config.NumberColumn(
+                                            "Valor manual (R$)", min_value=0.0, step=50.0, format="R$ %.2f")
+                                    },
+                                    key="editor_pendencias_fp",
+                                )
+                                decisoes = {}
+                                for _, registro in editor.iterrows():
+                                    pos = int(registro["Linha importada"]) - 2
+                                    decisao = registro["Decisão"]
+                                    valor = higienizar_valor_monetario_para_calculo(registro["Valor manual (R$)"])
+                                    if decisao == "Sem cobrança":
+                                        decisoes[pos] = 0.0
+                                    elif decisao == "Cobrar" and valor > 0:
+                                        decisoes[pos] = valor
+                                if decisoes:
+                                    df_filtrado, auditoria_duplicados, ids_pendentes, pendencias = consolidar_cobrancas_por_arquivo(df, decisoes)
+                                st.caption(f"Pendentes após revisão: {len(pendencias)}")
+                                if not pendencias.empty:
+                                    st.download_button(
+                                        "📥 Baixar pendências (CSV)",
+                                        data=pendencias.to_csv(index=False, sep=";").encode("utf-8-sig"),
+                                        file_name="FPF_pendencias_de_cobranca.csv", mime="text/csv")
+                        if ids_pendentes:
+                            st.warning(f"{ids_pendentes} linha(s) sem FP ou Nº Mapa: não foram mescladas automaticamente. Confira antes de arquivar.")
+                        if not auditoria_duplicados.empty:
+                            st.info(f"{len(auditoria_duplicados)} arquivo(s) com serviços repetidos: cobrado somente o serviço de maior valor.")
+                            with st.expander("🔎 Conferir arquivos consolidados e valores descartados"):
+                                st.dataframe(auditoria_duplicados, use_container_width=True, hide_index=True)
 
 
 
@@ -562,7 +722,7 @@ def render_gestao_os():
 
 
 
-                            if st.button("💾 Gravar e Blindar Planilha no Cofre", use_container_width=True, type="primary"):
+                            if st.button("💾 Gravar e Blindar Planilha no Cofre", use_container_width=True, type="primary", disabled=not pendencias.empty):
 
                                 tot_faturado = pd.to_numeric(df_filtrado["Valor"], errors='coerce').sum()
 
@@ -622,16 +782,17 @@ def render_gestao_os():
 
                 bloco = df_base[df_base["Flash Point"] == fp_sel]
 
-                cliente_in = st.text_input("Nome do Cliente Responsável:", value=str(bloco.iloc[0].get("Cliente", f"Parceiro {fp_sel}")))
+                cadastro = buscar_cliente(conn, fp_sel)
+                nome_padrao = (cadastro or {}).get("nome") or str(bloco.iloc[0].get("Cliente", f"Parceiro {fp_sel}"))
+                cliente_in = st.text_input("Nome do Cliente Responsável:", value=nome_padrao, key=f"os_nome_{fp_sel}")
+                cidade_in = st.text_input("Cidade:", value=(cadastro or {}).get("cidade", ""), key=f"os_cidade_{fp_sel}")
+                contato_in = st.text_input("Contato:", value=(cadastro or {}).get("contato", ""), key=f"os_contato_{fp_sel}")
 
 
 
                 df_prev = bloco.copy()
 
-                if "Descrição" in df_prev.columns:
-                    df_prev["Descrição"] = df_prev.apply(
-                        lambda linha: limpar_descricao_os(linha["Descrição"], aplica_tarifa_fp(linha)), axis=1
-                    )
+                if "Descrição" in df_prev.columns: df_prev["Descrição"] = df_prev["Descrição"].apply(limpar_descricao_os)
 
                 df_ed = st.data_editor(df_prev, num_rows="dynamic", use_container_width=True)
 
@@ -645,7 +806,7 @@ def render_gestao_os():
 
                 if st.button("🚀 Preencher e Gerar Documento de OS", use_container_width=True):
 
-                    buffer_docx = modificar_modelo_docx(modelo_word.read(), fp_sel, cliente_in, "Sede Técnica", "Contato Central", df_ed.to_dict(orient="records"), soma_total)
+                    buffer_docx = modificar_modelo_docx(modelo_word.getvalue(), fp_sel, cliente_in, cidade_in, contato_in, df_ed.to_dict(orient="records"), soma_total)
 
                     st.session_state.docx_atual_buffer = buffer_docx.getvalue()
 
@@ -698,6 +859,9 @@ def render_gestao_os():
         # ABA 3: PASTAS DIGITAIS DOS CLIENTES (VISÃO MENSAL)
 
         # ====================================================
+
+        with aba_cadastro:
+            render_cadastro_clientes(conn)
 
         with aba3_mensal:
 
