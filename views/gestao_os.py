@@ -209,7 +209,7 @@ def gerar_excel_agrupado(df):
 
 def _eh_stage2(descricao):
     """Reconhece STAG2, STAG 2, STAGE2, STAGE 2 e STG2."""
-    return bool(re.search(r"(?<![A-Z0-9])(?:STAGE|STAG|STG)\\s*[-_]?\\s*2(?![0-9])", descricao))
+    return bool(re.search(r"(?<![A-Z0-9])(?:STAGE|STAG|STG)\s*[-_]?\s*2(?![0-9])", descricao))
 
 
 def calcular_valor_inicial(linha):
@@ -226,7 +226,7 @@ def calcular_valor_inicial(linha):
     ]) and "VOLVO TRUCK" not in veiculo
 
     # Compatibilidade com as prioridades financeiras já existentes.
-    p0420 = bool(re.search(r"P\\s*0?\\s*420", descricao))
+    p0420 = bool(re.search(r"P\s*0?\s*420", descricao))
     mod = bool(re.search(r"(?<![A-Z0-9])MOD(?![A-Z0-9])", descricao))
     off = bool(re.search(r"(?<![A-Z0-9])OFF(?![A-Z0-9])", descricao))
     stage2 = _eh_stage2(descricao)
@@ -256,9 +256,9 @@ def _id_arquivo_normalizado(valor):
     if isinstance(valor, float) and valor.is_integer():
         return str(int(valor))
     texto = str(valor).strip()
-    if re.fullmatch(r"\\d+\\.0+", texto):
+    if re.fullmatch(r"\d+\.0+", texto):
         texto = texto.split(".")[0]
-    return re.sub(r"\\s+", " ", texto).upper()
+    return re.sub(r"\s+", " ", texto).upper()
 
 
 def consolidar_cobrancas_por_arquivo(df):
@@ -288,7 +288,7 @@ def consolidar_cobrancas_por_arquivo(df):
 
     # Mantém somente linhas de total explicitamente identificadas.
     descricao = base["Descrição"].fillna("").astype(str) if "Descrição" in base else pd.Series("", index=base.index)
-    total_linhas = descricao.str.fullmatch(r"\\s*(?:TOTAL|SUBTOTAL)(?:\\s+.*)?", case=False)
+    total_linhas = descricao.str.fullmatch(r"\s*(?:TOTAL|SUBTOTAL)(?:\s+.*)?", case=False)
     base = base.loc[~total_linhas].copy()
 
     base["Valor"] = base.apply(calcular_valor_inicial, axis=1)
