@@ -330,7 +330,7 @@ def limpar_descricao_os(desc):
 
         return f"MOD OFF {match.group(0).replace(' ', '')}" if "MOD" in desc and "OFF" in desc else f"MOD {match.group(0).replace(' ', '')}" if "MOD" in desc else f"OFF {match.group(0).replace(' ', '')}" if "OFF" in desc else match.group(0).replace(" ", "")
 
-    if re.search(r'S\s*T\s*A\s*G\s*E\s*2', desc): return "STAG 2"
+    if _eh_stage2(desc): return "STAG 2"
 
     return "MOD" if "MOD" in desc else "OFF" if "OFF" in desc else desc
 
