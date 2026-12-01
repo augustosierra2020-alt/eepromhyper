@@ -231,14 +231,19 @@ def calcular_valor_inicial(linha):
     off = bool(re.search(r"(?<![A-Z0-9])OFF(?![A-Z0-9])", descricao))
     stage2 = _eh_stage2(descricao)
 
-    if mod and p0420:
-        return 1400.0 if especial else 650.0
+    # Um arquivo pode citar mais de um serviço: aplica o maior preço.
+    # Não soma MOD + OFF e mantém as faixas de valores existentes.
+    opcoes = []
     if p0420:
-        return 200.0
+        opcoes.append(200.0)
     if stage2:
-        return 1400.0 if especial else 650.0
-    if mod or off:
-        return 700.0 if especial else 350.0
+        opcoes.append(1400.0 if especial else 650.0)
+    if mod and p0420:
+        opcoes.append(1400.0 if especial else 650.0)
+    elif mod or off:
+        opcoes.append(700.0 if especial else 350.0)
+    if opcoes:
+        return max(opcoes)
 
     # ORI puro significa leitura original, não um serviço faturável.
     if re.search(r"(?<![A-Z0-9])(?:ORI|ORIGINAL)(?![A-Z0-9])", descricao):
