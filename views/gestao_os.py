@@ -400,6 +400,44 @@ def ler_planilha_fp_cached(nome, conteudo):
     return tabela
 
 
+def preparar_relatorio_os(df):
+    """Lê uma planilha já faturada sem recalcular nem perder o valor aprovado.
+
+    As linhas de subtotal, separação e registros sem identificação são
+    separados em relatórios de conferência, nunca vendidos como serviços.
+    """
+    base, removidas = limpar_linhas_estruturais_fp(df)
+    ids = base["Nº Mapa"].map(_id_arquivo_normalizado)
+    fps = base["Flash Point"].map(_id_arquivo_normalizado)
+    invalidos = ids.eq("") | fps.eq("")
+    rejeitados = base.loc[invalidos].copy()
+    validos = base.loc[~invalidos].copy().reset_index(drop=True)
+    if "Valor" not in validos.columns:
+        raise ValueError("Relatório filtrado sem coluna 'Valor'. Use o modo Lista FP original.")
+    if validos.empty:
+        raise ValueError("Nenhuma linha com FP e Arquivo ID válidos foi encontrada.")
+    validos["Valor"] = validos["Valor"].map(higienizar_valor_monetario_para_calculo)
+    # O relatório filtrado é uma fonte já precificada: não atribui tarifas novas.
+    # Valores ausentes ou zerados são separados para conferência.
+    sem_preco = validos["Valor"] <= 0
+    pendentes = validos.loc[sem_preco].copy()
+    validos = validos.loc[~sem_preco].copy()
+    validos["_fp_key"] = validos["Flash Point"].map(_id_arquivo_normalizado)
+    validos["_id_key"] = validos["Nº Mapa"].map(_id_arquivo_normalizado)
+    validos["_ordem"] = range(len(validos))
+    validos = validos.sort_values(["Valor", "_ordem"], kind="stable")
+    grupos = validos.groupby(["_fp_key", "_id_key"], sort=False).size()
+    final = validos.drop_duplicates(["_fp_key", "_id_key"], keep="last")
+    auditoria = []
+    for chave, n in grupos.items():
+        if n > 1:
+            linha = final.loc[(final["_fp_key"] == chave[0]) & (final["_id_key"] == chave[1])].iloc[0]
+            auditoria.append({"Flash Point": linha["Flash Point"], "Nº Mapa": linha["Nº Mapa"],
+                "Ocorrências": int(n), "Valor cobrado": float(linha["Valor"])})
+    final = final.sort_values("_ordem").drop(columns=["_fp_key", "_id_key", "_ordem"]).reset_index(drop=True)
+    return final, pd.DataFrame(auditoria), rejeitados, pendentes, removidas
+
+
 @st.cache_data(show_spinner=False, max_entries=4)
 def excel_fp_cached(df):
     return gerar_excel_agrupado(df).getvalue()
@@ -671,129 +709,114 @@ def render_gestao_os():
                         dfs.append(df_temp)
 
                     if dfs:
-
-                        df = pd.concat(dfs, ignore_index=True)
-                        df, linhas_estruturais = limpar_linhas_estruturais_fp(df)
+                        df_entrada = pd.concat(dfs, ignore_index=True)
+                        relatorio_sugerido = "Valor" in df_entrada.columns and (
+                            "T" in df_entrada.columns or
+                            any("fechamento" in arquivo.name.lower() or "relatorio_final" in arquivo.name.lower() for arquivo in arquivos_carregados))
+                        modo = st.radio(
+                            "Tipo de planilha",
+                            ["Relatório já filtrado (para gerar OS)", "Lista FP original (calcular cobranças)"],
+                            index=0 if relatorio_sugerido else 1,
+                            horizontal=True, key="modo_importacao_gestao",
+                            help="Relatórios filtrados mantêm o Valor aprovado; lista FP original recalcula MOD/OFF/STAG 2.",
+                        )
+                        relatorio_pronto = modo.startswith("Relatório")
+                        df, linhas_estruturais = limpar_linhas_estruturais_fp(df_entrada)
                         if linhas_estruturais:
-                            st.caption(f"{linhas_estruturais} linha(s) de separação/subtotal do relatório filtrado ignorada(s), sem gerar pendências.")
-
-                        df_filtrado, auditoria_duplicados, ids_pendentes, pendencias = consolidar_cobrancas_por_arquivo(df)
-
-                        if not pendencias.empty:
-                            st.warning(f"⚠️ {len(pendencias)} linha(s) exigem revisão: descrições não determinam uma cobrança segura.")
-                            with st.expander("🔎 Conferência manual dos serviços não reconhecidos", expanded=True):
-                                st.caption("Escolha Cobrar e informe um valor, ou Sem cobrança para isentar. Enquanto houver pendências, o arquivamento fica bloqueado.")
-                                editor_base = pendencias.copy()
-                                editor_base["Decisão"] = "Pendente"
-                                editor_base["Valor manual (R$)"] = 0.0
-                                editor = st.data_editor(
-                                    editor_base,
-                                    hide_index=True,
-                                    use_container_width=True,
-                                    num_rows="fixed",
-                                    disabled=list(pendencias.columns),
-                                    column_config={
-                                        "Decisão": st.column_config.SelectboxColumn(
-                                            "Decisão", options=["Pendente", "Cobrar", "Sem cobrança"], required=True),
-                                        "Valor manual (R$)": st.column_config.NumberColumn(
-                                            "Valor manual (R$)", min_value=0.0, step=50.0, format="R$ %.2f")
-                                    },
-                                    key="editor_pendencias_fp",
-                                )
-                                decisoes = {}
-                                for _, registro in editor.iterrows():
-                                    pos = int(registro["Linha importada"]) - 2
-                                    decisao = registro["Decisão"]
-                                    valor = higienizar_valor_monetario_para_calculo(registro["Valor manual (R$)"])
-                                    if decisao == "Sem cobrança":
-                                        decisoes[pos] = 0.0
-                                    elif decisao == "Cobrar" and valor > 0:
-                                        decisoes[pos] = valor
-                                if decisoes:
-                                    df_filtrado, auditoria_duplicados, ids_pendentes, pendencias = consolidar_cobrancas_por_arquivo(df, decisoes)
-                                st.caption(f"Pendentes após revisão: {len(pendencias)}")
-                                if not pendencias.empty:
-                                    st.download_button(
-                                        "📥 Baixar pendências (CSV)",
-                                        data=pendencias.to_csv(index=False, sep=";").encode("utf-8-sig"),
-                                        file_name="FPF_pendencias_de_cobranca.csv", mime="text/csv")
-                        if ids_pendentes:
-                            st.warning(f"{ids_pendentes} linha(s) sem FP ou Nº Mapa: não foram mescladas automaticamente. Confira antes de arquivar.")
-                        if not auditoria_duplicados.empty:
-                            st.info(f"{len(auditoria_duplicados)} arquivo(s) com serviços repetidos: cobrado somente o serviço de maior valor.")
-                            with st.expander("🔎 Conferir arquivos consolidados e valores descartados"):
-                                st.dataframe(auditoria_duplicados, use_container_width=True, hide_index=True)
-
-
+                            st.caption(f"{linhas_estruturais} linhas de subtotal/separação ignoradas.")
+                        if relatorio_pronto:
+                            df_filtrado, auditoria_duplicados, rejeitados, pendencias, _ = preparar_relatorio_os(df)
+                            ids_pendentes = len(rejeitados)
+                        else:
+                            df_filtrado, auditoria_duplicados, ids_pendentes, pendencias = consolidar_cobrancas_por_arquivo(df)
+                            rejeitados = df.loc[
+                                df["Nº Mapa"].map(_id_arquivo_normalizado).eq("") |
+                                df["Flash Point"].map(_id_arquivo_normalizado).eq("")
+                            ].copy()
 
                         st.session_state.df_filtrado = df_filtrado
+                        if df_filtrado.empty:
+                            st.warning("Não há serviços com valor positivo para gerar OS.")
+                        else:
+                            st.success(f"{len(df_filtrado)} arquivo(s) com valores disponíveis para gerar OS.")
+                            st.dataframe(df_filtrado, use_container_width=True, height=350)
 
-                        st.dataframe(df_filtrado, use_container_width=True, height=360)
+                        if ids_pendentes:
+                            st.warning(
+                                f"{ids_pendentes} linha(s) com FP ou Arquivo ID ausente foram separadas. "
+                                "As OS dos demais arquivos podem ser geradas normalmente."
+                            )
+                            with st.expander("Conferir linhas sem identificação"):
+                                st.dataframe(rejeitados, hide_index=True, use_container_width=True)
+                                st.download_button("Baixar linhas sem identificação (CSV)",
+                                    data=rejeitados.to_csv(index=False, sep=";").encode("utf-8-sig"),
+                                    file_name="fp_sem_identificacao.csv", mime="text/csv")
 
+                        if not pendencias.empty:
+                            st.warning(f"{len(pendencias)} registro(s) sem cobrança definida exigem conferência.")
+                            with st.expander("Conferir registros sem cobrança", expanded=False):
+                                st.dataframe(pendencias, hide_index=True, use_container_width=True)
+                                st.download_button("Baixar pendências (CSV)",
+                                    data=pendencias.to_csv(index=False, sep=";").encode("utf-8-sig"),
+                                    file_name="fp_pendencias.csv", mime="text/csv")
 
+                        if not auditoria_duplicados.empty:
+                            with st.expander("Conferir arquivos com múltiplos envios"):
+                                st.dataframe(auditoria_duplicados, hide_index=True, use_container_width=True)
 
-                        # --- NOVO BOTÃO DE EXPORTAÇÃO DA PLANILHA FINAL ---
-
-                        st.markdown("---")
-
-                        st.markdown("### 📥 Exportar Planilha Processada (Organizada por Código FP)")
-
-                        st.caption("Baixe a planilha completa com filtros, valores calculados, subtotais e blocos visuais por cliente.")
-
-
-
-                        try:
-                            excel_data = excel_fp_cached(df_filtrado)
+                        st.markdown("### Exportar planilha processada")
+                        st.caption("A exportação é preparada somente quando solicitada, evitando atrasos na abertura da tela.")
+                        # Não recalcular Excel a cada alteração de campo na tela.
+                        if st.button("📥 Preparar Excel para download", disabled=df_filtrado.empty,
+                                     key="gerar_excel_fp"):
+                            st.session_state["excel_fp_pronto"] = excel_fp_cached(df_filtrado)
+                        if st.session_state.get("excel_fp_pronto"):
                             st.download_button(
-                                label="📥 Baixar Planilha Final Oficial (.xlsx)",
-                                data=excel_data,
+                                "⬇️ Baixar planilha filtrada (.xlsx)",
+                                data=st.session_state["excel_fp_pronto"],
                                 file_name=f"FPF_Relatorio_Final_{datetime.now().strftime('%d_%m_%Y')}.xlsx",
                                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                                use_container_width=True
+                                key="baixar_excel_fp",
                             )
-                        except Exception as erro_excel:
-                            st.error(f"Falha apenas na exportação Excel: {erro_excel}")
-
-                        st.markdown("---")
-
-
-
-                        with st.container(border=True):
-
-                            st.markdown("### 📅 Arquivamento Definitivo no Banco de Dados Mestre")
-
-                            col_sm1, col_sm2 = st.columns(2)
-
-                            mes_nome_in = col_sm1.selectbox("Informe o Mês:", ["Janeiro", "Fevereiro", "Março", "Abril", "Maio", "Junho", "Julho", "Agosto", "Setembro", "Outubro", "Novembro", "Dezembro"], index=datetime.now().month-1)
-
-                            ano_nome_in = col_sm2.number_input("Informe o Ano:", value=datetime.now().year, step=1)
-
-                            pasta_mes_designada = f"{mes_nome_in} - {ano_nome_in}"
-
-
-
-                            if st.button("💾 Gravar e Blindar Planilha no Cofre", use_container_width=True, type="primary", disabled=not pendencias.empty):
-
-                                tot_faturado = pd.to_numeric(df_filtrado["Valor"], errors='coerce').sum()
-
-                                cursor.execute("INSERT OR REPLACE INTO planilhas_mensais (mes_ano, dados_json, total_faturado) VALUES (?, ?, ?)", (pasta_mes_designada, df_filtrado.to_json(orient="records"), float(tot_faturado)))
-
-
-
-                                if "Flash Point" in df_filtrado.columns:
-
-                                    for fp_item in df_filtrado["Flash Point"].dropna().unique():
-
-                                        fp_clean = str(fp_item).strip().upper()
-
-                                        if fp_clean: cursor.execute("INSERT OR IGNORE INTO clientes_fp (fp_codigo, cidade, contato) VALUES (?, '', '')", (fp_clean,))
-
-                                conn.commit()
-
-                                backup_local_para_nuvem_async()
-
-                                st.success(f"✅ Sucesso Absoluto! Lote de faturamento '{pasta_mes_designada}' blindado permanentemente!")
-
+                        st.markdown("### Salvar planilha do mês")
+                        col_sm1, col_sm2 = st.columns(2)
+                        mes_nome_in = col_sm1.selectbox("Informe o Mês:", [
+                            "Janeiro", "Fevereiro", "Março", "Abril", "Maio", "Junho",
+                            "Julho", "Agosto", "Setembro", "Outubro", "Novembro", "Dezembro"],
+                            index=datetime.now().month-1)
+                        ano_nome_in = col_sm2.number_input("Informe o Ano:", value=datetime.now().year, step=1)
+                        pasta_mes_designada = f"{mes_nome_in} - {ano_nome_in}"
+                        if ids_pendentes or not pendencias.empty:
+                            st.caption("Para salvar mesmo com linhas excluídas, é necessário confirmar que os itens separados foram revisados.")
+                        confirmar_exclusoes = st.checkbox(
+                            "Conferi as linhas separadas e autorizo salvar somente os serviços identificados",
+                            value=False, key="confirmar_pendencias_salvar_fp",
+                        ) if (ids_pendentes or not pendencias.empty) else True
+                        cursor.execute("SELECT 1 FROM planilhas_mensais WHERE mes_ano = ?", (pasta_mes_designada,))
+                        existe_mes = cursor.fetchone() is not None
+                        confirmar_substituicao = st.checkbox(
+                            "Confirmo substituir o fechamento deste mês já existente",
+                            value=False, key="confirmar_substituir_fp",
+                        ) if existe_mes else True
+                        salvar_habilitado = not df_filtrado.empty and confirmar_exclusoes and confirmar_substituicao
+                        if st.button("💾 Salvar planilha mensal",
+                                     disabled=not salvar_habilitado, type="primary",
+                                     key="salvar_planilha_fp"):
+                            valor_total = pd.to_numeric(df_filtrado["Valor"], errors="coerce").sum()
+                            cursor.execute(
+                                "INSERT OR REPLACE INTO planilhas_mensais (mes_ano, dados_json, total_faturado) VALUES (?, ?, ?)",
+                                (pasta_mes_designada, df_filtrado.to_json(orient="records"), float(valor_total))
+                            )
+                            for fp in df_filtrado["Flash Point"].dropna().unique():
+                                codigo = str(fp).strip().upper()
+                                if codigo:
+                                    cursor.execute(
+                                        "INSERT OR IGNORE INTO clientes_fp (fp_codigo, cidade, contato) VALUES (?, '', '')",
+                                        (codigo,)
+                                    )
+                            conn.commit()
+                            backup_local_para_nuvem_async()
+                            st.success("Fechamento salvo localmente. Backup remoto solicitado, ainda não confirmado.")
                 except Exception as e: 
 
                     st.error(f"Erro no processamento da planilha: {e}")
