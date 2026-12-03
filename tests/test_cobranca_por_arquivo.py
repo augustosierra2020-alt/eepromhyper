@@ -105,6 +105,35 @@ class CobrancaArquivoTest(unittest.TestCase):
         final, _, _, _ = consolidar_cobrancas_por_arquivo(df)
         self.assertEqual(final.iloc[0]["Descrição"], "OFF")
 
+    def test_reimportacao_planilha_filtrada_sem_falsos_avisos(self):
+        # Exportador inclui subtotal e linhas em branco entre clientes.
+        df = pd.DataFrame([
+            {"Flash Point": "F8884", "Nº Mapa": "250", "Descrição": "STAG 2", "Veículo": "MASSEY"},
+            {"Flash Point": "F8884", "Nº Mapa": "", "Descrição": "TOTAL DO CLIENTE", "Veículo": None},
+            {"Flash Point": None, "Nº Mapa": None, "Descrição": None, "Veículo": None},
+            {"Flash Point": "F8884", "Nº Mapa": "251", "Descrição": "STAG 2", "Veículo": "MASSEY"},
+        ])
+        final, _, faltantes, pendencias = consolidar_cobrancas_por_arquivo(df)
+        self.assertEqual(len(final), 2)
+        self.assertEqual(faltantes, 0)
+        self.assertTrue(pendencias.empty)
+
+    def test_linha_com_id_faltante_nao_e_descartada(self):
+        df = entrada(("FP1", None, "OFF", "FIAT", ""))
+        final, _, faltantes, _ = consolidar_cobrancas_por_arquivo(df)
+        self.assertEqual(faltantes, 1)
+        self.assertEqual(len(final), 1)
+
+    def test_tarifa_especial_do_sistema_permanece(self):
+        for descricao, esperado in (("STAG 2", 1600), ("MOD", 1200), ("OFF", 1200)):
+            with self.subTest(descricao=descricao):
+                self.assertEqual(calcular_valor_inicial({
+                    "Descrição": descricao, "Veículo": "IVECO", "Tipo": "MD1CS"
+                }), esperado)
+        self.assertEqual(calcular_valor_inicial({
+            "Descrição": "STG2", "Veículo": "IVECO", "Ano Modelo": "2024"
+        }), 1600)
+
 
 if __name__ == "__main__":
     unittest.main()
