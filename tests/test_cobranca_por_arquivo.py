@@ -1,4 +1,4 @@
-"""Testes de regressão: uma cobrança por arquivo FP, com maior preço."""
+"""Testes de regressão: cobrança única por FP + Arquivo ID e reimportação de relatórios."""
 import unittest
 import pandas as pd
 from views.gestao_os import calcular_valor_inicial, consolidar_cobrancas_por_arquivo
