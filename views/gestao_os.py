@@ -409,7 +409,7 @@ def consolidar_cobrancas_por_arquivo(df, decisoes=None):
     """Uma cobrança por FP + Arquivo ID, pelo maior valor; desempate por data."""
     for coluna in ("Nº Mapa", "Flash Point", "Descrição"):
         if coluna not in df.columns:
-            raise ValueError(f"Coluna obrigatória ausente: {coluna}. Confira o cabeçalho da planilha FP.")
+            raise ValueError(f"Coluna obrigatória ausente: {coluna} (Arquivo ID / Flash Point / Descrição). Confira o cabeçalho da planilha FP.")
 
     base, linhas_estruturais = limpar_linhas_estruturais_fp(df)
     base["_posicao"] = range(len(base))
@@ -459,11 +459,14 @@ def consolidar_cobrancas_por_arquivo(df, decisoes=None):
         ocorrencias=("_posicao", "size"),
         pendencias=("_preco", lambda coluna: int(coluna.isna().sum())),
     )
-    vencedores = ordenado.drop_duplicates(subset="_chave", keep="last").set_index("_chave")
+    vencedores = {
+        linha["_chave"]: linha
+        for _, linha in ordenado.drop_duplicates(subset="_chave", keep="last").iterrows()
+    }
     for chave, dados in contagem.loc[contagem["ocorrencias"] > 1].iterrows():
-        if chave not in vencedores.index:
+        escolhido = vencedores.get(chave)
+        if escolhido is None:
             continue
-        escolhido = vencedores.loc[chave]
         auditoria.append({
             "Flash Point": escolhido["Flash Point"],
             "Nº Mapa": escolhido["Nº Mapa"],
