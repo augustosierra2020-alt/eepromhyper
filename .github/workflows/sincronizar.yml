@@ -13,6 +13,40 @@ jobs:
           fetch-depth: 0
           lfs: true
 
+      - name: Instalar biblioteca Hugging Face
+        run: python -m pip install "huggingface_hub>=0.30,<2"
+
+      - name: Verificar backup SQLite ANTES de reiniciar o Space
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          python - <<'PY'
+          import os, sqlite3
+          from pathlib import Path
+          from huggingface_hub import hf_hub_download
+          token = os.environ.get("HF_TOKEN")
+          if not token:
+              raise SystemExit("DEPLOY BLOQUEADO: secret HF_TOKEN ausente.")
+          caminho = hf_hub_download(
+              repo_id="GrizzlyBear25/HyperTork_DB",
+              filename="eeprom_master.db",
+              repo_type="dataset",
+              token=token,
+              force_download=True,
+          )
+          with sqlite3.connect(Path(caminho).resolve().as_uri() + "?mode=ro", uri=True) as conn:
+              if conn.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+                  raise SystemExit("DEPLOY BLOQUEADO: backup SQLite remoto corrompido.")
+              tabelas = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+              obrigatorias = {"clientes_fp", "os_salvas", "planilhas_mensais"}
+              if not obrigatorias.issubset(tabelas):
+                  raise SystemExit("DEPLOY BLOQUEADO: backup sem tabelas de clientes/OS/faturamento.")
+              totais = {t: conn.execute('SELECT COUNT(*) FROM "' + t + '"').fetchone()[0] for t in obrigatorias}
+              print("Backup remoto íntegro; contagens preservadas:", totais)
+              if not (totais["clientes_fp"] >= 103 and totais["os_salvas"] >= 15 and totais["planilhas_mensais"] >= 2):
+                  raise SystemExit("DEPLOY BLOQUEADO: backup com menos dados do que o último ponto de recuperação conhecido.")
+          PY
+
       - name: Enviar para o Hugging Face
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
