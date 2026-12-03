@@ -734,6 +734,19 @@ def render_gestao_os():
                                 df["Flash Point"].map(_id_arquivo_normalizado).eq("")
                             ].copy()
 
+                        # Remove o download antigo se o usuário trocou de arquivo,
+                        # modo ou dados filtrados na mesma sessão.
+                        import hashlib
+                        assinatura = hashlib.sha256(
+                            (modo + "|" + "|".join(
+                                hashlib.sha256(arq.getvalue()).hexdigest()
+                                for arq in arquivos_carregados
+                            )).encode("utf-8")
+                        ).hexdigest()
+                        if st.session_state.get("_excel_fp_assinatura") != assinatura:
+                            st.session_state.pop("excel_fp_pronto", None)
+                            st.session_state["_excel_fp_assinatura"] = assinatura
+
                         st.session_state.df_filtrado = df_filtrado
                         if df_filtrado.empty:
                             st.warning("Não há serviços com valor positivo para gerar OS.")
