@@ -1,7 +1,7 @@
 """Testes de regressão: cobrança única por FP + Arquivo ID e reimportação de relatórios."""
 import unittest
 import pandas as pd
-from views.gestao_os import calcular_valor_inicial, consolidar_cobrancas_por_arquivo
+from views.gestao_os import calcular_valor_inicial, consolidar_cobrancas_por_arquivo, preparar_relatorio_os
 
 
 def entrada(*linhas):
@@ -133,6 +133,40 @@ class CobrancaArquivoTest(unittest.TestCase):
         self.assertEqual(calcular_valor_inicial({
             "Descrição": "STG2", "Veículo": "IVECO", "Ano Modelo": "2024"
         }), 1600)
+
+    def test_relatorio_filtrado_preserva_valor_sem_recalcular(self):
+        df = pd.DataFrame([
+            {"T": "MOD", "Flash Point": "F4900", "Nº Mapa": "234",
+             "Veículo": "NISSAN", "Descrição": "F4900 - 00234. STG2", "Valor": 999.0},
+            {"T": "MOD", "Flash Point": "F4900", "Nº Mapa": "234",
+             "Veículo": "NISSAN", "Descrição": "F4900 - 00234. OFF", "Valor": 350.0},
+            {"T": "MOD", "Flash Point": None, "Nº Mapa": None,
+             "Veículo": None, "Descrição": None, "Valor": None},
+            {"T": "MOD", "Flash Point": "F4900", "Nº Mapa": None,
+             "Veículo": None, "Descrição": "texto incompleto", "Valor": None},
+        ])
+        final, auditoria, rejeitados, pendencias, _ = preparar_relatorio_os(df)
+        self.assertEqual(len(final), 1)
+        self.assertEqual(float(final.iloc[0]["Valor"]), 999.0)
+        self.assertEqual(len(auditoria), 1)
+        self.assertEqual(len(rejeitados), 2)
+        self.assertTrue(pendencias.empty)
+
+    def test_reimportacao_relatorio_real_com_subtotal(self):
+        df = pd.DataFrame([
+            {"Flash Point": "F8884", "Nº Mapa": "250", "Descrição": "STAG 2",
+             "Valor": 1400.0},
+            {"Flash Point": "F8884", "Nº Mapa": "251", "Descrição": "STAG 2",
+             "Valor": 1400.0},
+            {"Flash Point": "F8884", "Nº Mapa": None, "Descrição": "TOTAL DO CLIENTE",
+             "Valor": 2800.0},
+            {"Flash Point": None, "Nº Mapa": None, "Descrição": None, "Valor": None},
+        ])
+        final, _, rejeitados, pendencias, removidas = preparar_relatorio_os(df)
+        self.assertEqual(len(final), 2)
+        self.assertEqual(removidas, 2)
+        self.assertTrue(rejeitados.empty)
+        self.assertTrue(pendencias.empty)
 
 
 if __name__ == "__main__":
