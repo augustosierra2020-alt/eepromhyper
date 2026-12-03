@@ -338,13 +338,80 @@ def _id_arquivo_normalizado(valor):
     return re.sub(r"\s+", " ", texto)
 
 
+
+def limpar_linhas_estruturais_fp(df):
+    """Retira separadores e totais gerados pela exportação; nunca remove serviço real."""
+    base = df.copy()
+    # Algumas planilhas já filtradas têm uma linha vazia após cada subtotal.
+    sem_conteudo = base.apply(
+        lambda linha: all(
+            pd.isna(v) or (isinstance(v, str) and not v.strip())
+            for v in linha
+        ), axis=1
+    )
+    descricao = base["Descrição"].fillna("").astype(str).str.strip() if "Descrição" in base else pd.Series("", index=base.index)
+    # Só trata texto de total como linha estrutural quando não existe Arquivo ID.
+    identificador = base["Nº Mapa"] if "Nº Mapa" in base else pd.Series(None, index=base.index)
+    sem_mapa = identificador.isna() | identificador.astype(str).str.strip().isin(("", "nan", "None"))
+    soma_exportada = descricao.str.match(r"^(?:TOTAL(?:\s+DO\s+CLIENTE)?|SUBTOTAL)(?:\s|$)", case=False) & sem_mapa
+    removidas = int((sem_conteudo | soma_exportada).sum())
+    return base.loc[~(sem_conteudo | soma_exportada)].reset_index(drop=True), removidas
+
+
+@st.cache_data(show_spinner=False, max_entries=6)
+def ler_planilha_fp_cached(nome, conteudo):
+    """Armazena a leitura por conteúdo; não reinterpreta arquivos a cada clique."""
+    nome = nome.lower()
+    if nome.endswith(".csv"):
+        import csv
+        # O arquivo FP usa ';', mas planilhas já filtradas podem usar ','.
+        texto = None
+        for encoding in ("utf-8-sig", "cp1252", "latin-1"):
+            try:
+                texto = conteudo.decode(encoding)
+                break
+            except UnicodeDecodeError:
+                continue
+        if texto is None:
+            raise ValueError("Não foi possível identificar a codificação do CSV.")
+        amostra = texto[:16000]
+        try:
+            separador = csv.Sniffer().sniff(amostra, delimiters=";,\t").delimiter
+        except csv.Error:
+            separador = ";" if amostra.count(";") >= amostra.count(",") else ","
+        tabela = pd.read_csv(io.StringIO(texto), sep=separador, dtype={"Arquivo ID": "string", "Nº Mapa": "string", "FlashPoint": "string", "Flash Point": "string"})
+    else:
+        tabela = pd.read_excel(io.BytesIO(conteudo), dtype={"Arquivo ID": "string", "Nº Mapa": "string", "FlashPoint": "string", "Flash Point": "string"})
+    tabela.columns = [limpar_caracteres_excel(str(c).strip()) for c in tabela.columns]
+    for col in list(tabela.columns):
+        # normaliza espaços e grafias sem trocar os nomes do cliente ou serviço
+        chave = re.sub(r"\s+", "", col).casefold()
+        if chave == "flashpoint" and col != "Flash Point":
+            tabela.rename(columns={col: "Flash Point"}, inplace=True)
+    aliases = {"Arquivo ID": "Nº Mapa", "Fabricante": "Veículo",
+               "Matrícula": "Placa", "Nome arquivo": "Descrição", "Dada": "Data"}
+    tabela.rename(columns=aliases, inplace=True, errors="ignore")
+    if tabela.columns.duplicated().any():
+        repetidas = tabela.columns[tabela.columns.duplicated()].tolist()
+        raise ValueError(f"Colunas duplicadas após normalização: {repetidas}")
+    obrigatorias = {"Flash Point", "Nº Mapa", "Descrição"}
+    if not obrigatorias.issubset(tabela.columns):
+        raise ValueError(f"Faltam colunas: {sorted(obrigatorias - set(tabela.columns))}. Confirme se é uma lista FP ou relatório filtrado.")
+    return tabela
+
+
+@st.cache_data(show_spinner=False, max_entries=4)
+def excel_fp_cached(df):
+    return gerar_excel_agrupado(df).getvalue()
+
+
 def consolidar_cobrancas_por_arquivo(df, decisoes=None):
     """Uma cobrança por FP + Arquivo ID, pelo maior valor; desempate por data."""
     for coluna in ("Nº Mapa", "Flash Point", "Descrição"):
         if coluna not in df.columns:
             raise ValueError(f"Coluna obrigatória ausente: {coluna}. Confira o cabeçalho da planilha FP.")
 
-    base = df.copy().reset_index(drop=True)
+    base, linhas_estruturais = limpar_linhas_estruturais_fp(df)
     base["_posicao"] = range(len(base))
     base["_fp"] = base["Flash Point"].map(_id_arquivo_normalizado)
     base["_id"] = base["Nº Mapa"].map(_id_arquivo_normalizado)
@@ -386,21 +453,24 @@ def consolidar_cobrancas_por_arquivo(df, decisoes=None):
     eleitos = ordenado.drop_duplicates(subset="_chave", keep="last")
     eleitos = eleitos.loc[eleitos["_preco"] > 0].sort_values("_posicao")
     eleitos["Valor"] = eleitos["_preco"]
+    # Auditoria vetorizada: evita varrer todo o DataFrame uma vez para cada ID.
     auditoria = []
-    for chave, grupo in base.groupby("_chave", sort=False):
-        if len(grupo) < 2:
+    contagem = base.groupby("_chave", sort=False).agg(
+        ocorrencias=("_posicao", "size"),
+        pendencias=("_preco", lambda coluna: int(coluna.isna().sum())),
+    )
+    vencedores = ordenado.drop_duplicates(subset="_chave", keep="last").set_index("_chave")
+    for chave, dados in contagem.loc[contagem["ocorrencias"] > 1].iterrows():
+        if chave not in vencedores.index:
             continue
-        possiveis = ordenado.loc[ordenado["_chave"] == chave]
-        if possiveis.empty:
-            continue
-        escolha = possiveis.iloc[-1]
+        escolhido = vencedores.loc[chave]
         auditoria.append({
-            "Flash Point": escolha["Flash Point"],
-            "Nº Mapa": escolha["Nº Mapa"],
-            "Ocorrências": len(grupo),
-            "Serviço cobrado": escolha["Descrição"],
-            "Valor cobrado": float(escolha["_preco"]),
-            "Registros sem classificação": int(grupo["_preco"].isna().sum())
+            "Flash Point": escolhido["Flash Point"],
+            "Nº Mapa": escolhido["Nº Mapa"],
+            "Ocorrências": int(dados["ocorrencias"]),
+            "Serviço cobrado": escolhido["Descrição"],
+            "Valor cobrado": float(escolhido["_preco"]),
+            "Registros sem classificação": int(dados["pendencias"]),
         })
     internas = ["_posicao", "_fp", "_id", "_chave", "_data", "_preco", "_tipo"]
     return eleitos.drop(columns=internas), pd.DataFrame(auditoria), int(sem_id.sum()), pendentes
@@ -593,39 +663,16 @@ def render_gestao_os():
                 try:
 
                     dfs = []
-
                     for arquivo in arquivos_carregados:
-
-                        conteudo = arquivo.read()
-
-                        if arquivo.name.endswith('.csv'):
-
-                            df_temp = pd.read_csv(io.BytesIO(conteudo), sep=";", encoding="utf-8")
-
-                        else:
-
-                            df_temp = pd.read_excel(io.BytesIO(conteudo))
-
-
-
-                        # Higieniza os campos textuais sem modificar números e datas.
-                        df_temp.columns = [limpar_caracteres_excel(str(c).strip()) for c in df_temp.columns]
-                        for coluna in df_temp.columns:
-                            df_temp[coluna] = df_temp[coluna].map(limpar_caracteres_excel)
-
-                        for col in list(df_temp.columns):
-
-                            if str(col).upper().replace(" ", "") == "FLASHPOINT": df_temp.rename(columns={col: "Flash Point"}, inplace=True)
-
-                        df_temp.rename(columns={"Arquivo ID": "Nº Mapa", "Fabricante": "Veículo", "Matrícula": "Placa", "Nome arquivo": "Descrição", "Dada": "Data"}, inplace=True, errors="ignore")
-
+                        df_temp = ler_planilha_fp_cached(arquivo.name, arquivo.getvalue())
                         dfs.append(df_temp)
-
-
 
                     if dfs:
 
                         df = pd.concat(dfs, ignore_index=True)
+                        df, linhas_estruturais = limpar_linhas_estruturais_fp(df)
+                        if linhas_estruturais:
+                            st.caption(f"{linhas_estruturais} linha(s) de separação/subtotal do relatório filtrado ignorada(s), sem gerar pendências.")
 
                         df_filtrado, auditoria_duplicados, ids_pendentes, pendencias = consolidar_cobrancas_por_arquivo(df)
 
@@ -678,7 +725,7 @@ def render_gestao_os():
 
                         st.session_state.df_filtrado = df_filtrado
 
-                        st.dataframe(df_filtrado, use_container_width=True)
+                        st.dataframe(df_filtrado, use_container_width=True, height=360)
 
 
 
@@ -693,7 +740,7 @@ def render_gestao_os():
 
 
                         try:
-                            excel_data = gerar_excel_agrupado(df_filtrado)
+                            excel_data = excel_fp_cached(df_filtrado)
                             st.download_button(
                                 label="📥 Baixar Planilha Final Oficial (.xlsx)",
                                 data=excel_data,
