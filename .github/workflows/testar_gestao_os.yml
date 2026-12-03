@@ -19,3 +19,29 @@ jobs:
         run: python -m py_compile views/gestao_os.py views/cadastro_clientes.py
       - name: Testes de regressão faturamento FP
         run: python -m unittest discover -s tests -p 'test_cobranca_por_arquivo.py' -v
+      - name: Verificar backup remoto do SQLite antes da implantação
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          python - <<'PY'
+          import os, sqlite3
+          from pathlib import Path
+          from huggingface_hub import hf_hub_download
+          token=os.environ.get("HF_TOKEN")
+          if not token:
+              raise SystemExit("BLOQUEADO: secret HF_TOKEN não disponível para validar o banco.")
+          path=hf_hub_download(
+              repo_id="GrizzlyBear25/HyperTork_DB",
+              filename="eeprom_master.db", repo_type="dataset",
+              token=token, force_download=True)
+          with sqlite3.connect(Path(path).resolve().as_uri()+"?mode=ro", uri=True) as conn:
+              chk=conn.execute("PRAGMA integrity_check").fetchall()
+              if chk != [("ok",)]:
+                  raise SystemExit("BLOQUEADO: backup HF falhou no PRAGMA integrity_check")
+              names={x[0] for x in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+              needed={"clientes_fp","os_salvas","planilhas_mensais"}
+              if not needed.issubset(names):
+                  raise SystemExit("BLOQUEADO: tabelas principais ausentes do backup HF")
+              counts={n:conn.execute('SELECT count(*) FROM "'+n+'"').fetchone()[0] for n in sorted(needed)}
+              print("Backup HF íntegro. Contagens:", counts)
+          PY
