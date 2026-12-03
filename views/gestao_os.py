@@ -643,55 +643,13 @@ def modificar_modelo_docx(modelo_bytes, flash_point, cliente_nome, city, contato
 
 # ==========================================
 
-def render_gestao_os():
-
-    st.title("📊 Gestão Estrutural & Ordens de Serviço (OS)")
-
-
-
-    if "df_filtrado" not in st.session_state: st.session_state.df_filtrado = None
-
-    if "os_mes_selecionado" not in st.session_state: st.session_state.os_mes_selecionado = ""
-
-    if "os_cliente_selecionado" not in st.session_state: st.session_state.os_cliente_selecionado = ""
-
-    if "backup_cliente_sel" not in st.session_state: st.session_state.backup_cliente_sel = ""
-
-
-
-    aba1, aba2, aba_cadastro, aba3_mensal, aba3_geral, aba4 = st.tabs([
-
-        "📋 Processamento", 
-
-        "📄 Gerar OS",
-        "👥 Cadastro de Clientes", 
-
-        "📅 Histórico Mensal", 
-
-        "💾 Backup de Clientes", 
-
-        "📊 Painel"
-
-    ])
-
-
-
+@st.fragment
+def _render_processamento_fragment():
+    """Evita que interações e uploads recarreguem todas as abas e o aplicativo."""
     conn = conectar_db_seguro()
-
     try:
-
-        migrar_clientes(conn)
         cursor = conn.cursor()
-
-
-
-        # ====================================================
-
-        # ABA 1: PROCESSAMENTO E EXTRAÇÃO AUTOMATIZADA
-
-        # ====================================================
-
-        with aba1:
+        with st.container():
 
             st.subheader("Processamento Inteligente (Suporte a Múltiplos Arquivos)")
 
@@ -833,16 +791,17 @@ def render_gestao_os():
                 except Exception as e: 
 
                     st.error(f"Erro no processamento da planilha: {e}")
+    finally:
+        conn.close()
 
 
-
-        # ====================================================
-
-        # ABA 2: EMISSOR DE OS INDIVIDUAL/LOTE VIA DOCX
-
-        # ====================================================
-
-        with aba2:
+@st.fragment
+def _render_emissor_os_fragment():
+    """Evita que interações e uploads recarreguem todas as abas e o aplicativo."""
+    conn = conectar_db_seguro()
+    try:
+        cursor = conn.cursor()
+        with st.container():
 
             st.subheader("📄 Emissor de Ordem de Serviço")
 
@@ -937,8 +896,69 @@ def render_gestao_os():
                         backup_local_para_nuvem_async()
 
                         st.success(f"✅ OS blindada na biblioteca de arquivos digitais do parceiro {fp_sel}!")
+    finally:
+        conn.close()
 
 
+def render_gestao_os():
+
+    st.title("📊 Gestão Estrutural & Ordens de Serviço (OS)")
+
+
+
+    if "df_filtrado" not in st.session_state: st.session_state.df_filtrado = None
+
+    if "os_mes_selecionado" not in st.session_state: st.session_state.os_mes_selecionado = ""
+
+    if "os_cliente_selecionado" not in st.session_state: st.session_state.os_cliente_selecionado = ""
+
+    if "backup_cliente_sel" not in st.session_state: st.session_state.backup_cliente_sel = ""
+
+
+
+    aba1, aba2, aba_cadastro, aba3_mensal, aba3_geral, aba4 = st.tabs([
+
+        "📋 Processamento", 
+
+        "📄 Gerar OS",
+        "👥 Cadastro de Clientes", 
+
+        "📅 Histórico Mensal", 
+
+        "💾 Backup de Clientes", 
+
+        "📊 Painel"
+
+    ])
+
+
+
+    conn = conectar_db_seguro()
+
+    try:
+
+        migrar_clientes(conn)
+        cursor = conn.cursor()
+
+
+
+        # ====================================================
+
+        # ABA 1: PROCESSAMENTO E EXTRAÇÃO AUTOMATIZADA
+
+        # ====================================================
+
+        with aba1:
+            _render_processamento_fragment()
+
+        # ====================================================
+
+        # ABA 2: EMISSOR DE OS INDIVIDUAL/LOTE VIA DOCX
+
+        # ====================================================
+
+        with aba2:
+            _render_emissor_os_fragment()
 
         # ====================================================
 
