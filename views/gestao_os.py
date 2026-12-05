@@ -1,3 +1,7 @@
+import hashlib
+import json
+import logging
+
 import streamlit as st
 
 import pandas as pd
@@ -32,6 +36,8 @@ from openpyxl.styles import Font, Alignment, PatternFill
 from openpyxl.utils import get_column_letter
 
 
+
+_log = logging.getLogger(__name__)
 
 BASE_DIR = os.path.abspath(os.path.dirname(os.path.dirname(__file__)))
 
@@ -643,6 +649,32 @@ def modificar_modelo_docx(modelo_bytes, flash_point, cliente_nome, city, contato
 
 # ==========================================
 
+def _atualizar_base_os(assinatura, df_filtrado):
+    """Atualiza a fonte da OS e retira downloads pendentes da outra aba."""
+    fonte_mudou = st.session_state.get("_excel_fp_assinatura") != assinatura
+    st.session_state.df_filtrado = df_filtrado
+    if not fonte_mudou:
+        return
+    st.session_state["_excel_fp_assinatura"] = assinatura
+    st.session_state.pop("excel_fp_pronto", None)
+    if st.session_state.pop("os_rascunho", None) is not None:
+        st.session_state["_os_fontes_alteradas"] = True
+        # O fragmento da planilha não redesenha sozinho a aba Gerar OS.
+        # Apenas se houver um download a retirar, refaz a página uma vez.
+        st.rerun()
+
+
+def _assinatura_os(assinatura_planilha, modelo_bytes, fp, nome, cidade, contato, linhas, total):
+    """Vincula o arquivo gerado a todos os dados que foram usados nele."""
+    # Os campos de serviço do DOCX são renderizados em texto; preservar a
+    # ordem das linhas é necessário para detectar exclusões/reordenações.
+    campos = ("Nº Mapa", "Data", "Veículo", "Placa", "Descrição", "Valor")
+    servicos = [[str(linha.get(campo, "")) for campo in campos] for linha in linhas]
+    origem = [assinatura_planilha, hashlib.sha256(modelo_bytes).hexdigest(),
+              fp, nome, cidade, contato, servicos, float(total)]
+    return hashlib.sha256(json.dumps(origem, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
 @st.fragment
 def _render_processamento_fragment():
     """Evita que interações e uploads recarreguem todas as abas e o aplicativo."""
@@ -657,8 +689,10 @@ def _render_processamento_fragment():
 
 
 
-            if arquivos_carregados:
-
+            if not arquivos_carregados:
+                _atualizar_base_os(None, None)
+            else:
+                fonte_processada = False
                 try:
 
                     dfs = []
@@ -692,20 +726,15 @@ def _render_processamento_fragment():
                                 df["Flash Point"].map(_id_arquivo_normalizado).eq("")
                             ].copy()
 
-                        # Remove o download antigo se o usuário trocou de arquivo,
-                        # modo ou dados filtrados na mesma sessão.
-                        import hashlib
+                        origem_planilha = [modo, [
+                            [arq.name, hashlib.sha256(arq.getvalue()).hexdigest()]
+                            for arq in arquivos_carregados
+                        ]]
                         assinatura = hashlib.sha256(
-                            (modo + "|" + "|".join(
-                                hashlib.sha256(arq.getvalue()).hexdigest()
-                                for arq in arquivos_carregados
-                            )).encode("utf-8")
+                            json.dumps(origem_planilha, ensure_ascii=False).encode("utf-8")
                         ).hexdigest()
-                        if st.session_state.get("_excel_fp_assinatura") != assinatura:
-                            st.session_state.pop("excel_fp_pronto", None)
-                            st.session_state["_excel_fp_assinatura"] = assinatura
-
-                        st.session_state.df_filtrado = df_filtrado
+                        fonte_processada = True
+                        _atualizar_base_os(assinatura, df_filtrado)
                         if df_filtrado.empty:
                             st.warning("Não há serviços com valor positivo para gerar OS.")
                         else:
@@ -788,8 +817,11 @@ def _render_processamento_fragment():
                             conn.commit()
                             backup_local_para_nuvem_async()
                             st.success("Fechamento salvo localmente. Backup remoto solicitado, ainda não confirmado.")
-                except Exception as e: 
+                except Exception as e:
 
+                    # Não continuar emitindo a partir do último upload válido.
+                    if not fonte_processada:
+                        _atualizar_base_os(None, None)
                     st.error(f"Erro no processamento da planilha: {e}")
     finally:
         conn.close()
@@ -809,23 +841,27 @@ def _render_emissor_os_fragment():
 
             if st.session_state.df_filtrado is None or st.session_state.df_filtrado.empty: 
 
+                st.session_state.pop("os_rascunho", None)
                 st.info("Carregue e filtre uma planilha na aba anterior primeiro.")
 
             elif modelo_word is None: 
 
+                st.session_state.pop("os_rascunho", None)
                 st.warning("Anexe o template Word da oficina.")
 
             else:
 
                 df_base = st.session_state.df_filtrado
 
-                fp_list = sorted(list(set(str(v).strip() for v in df_base["Flash Point"].unique() if pd.notna(v))))
+                assinatura_planilha = st.session_state.get("_excel_fp_assinatura")
+                fp_normalizado = df_base["Flash Point"].astype("string").str.strip()
+                fp_list = sorted(fp_normalizado.dropna().unique().tolist())
 
                 fp_sel = st.selectbox("Selecione o Código do Cliente (Flash Point):", fp_list)
 
 
 
-                bloco = df_base[df_base["Flash Point"] == fp_sel]
+                bloco = df_base[fp_normalizado == fp_sel]
 
                 cadastro = buscar_cliente(conn, fp_sel)
                 nome_padrao = (cadastro or {}).get("nome") or str(bloco.iloc[0].get("Cliente", f"Parceiro {fp_sel}"))
@@ -839,7 +875,10 @@ def _render_emissor_os_fragment():
 
                 if "Descrição" in df_prev.columns: df_prev["Descrição"] = df_prev["Descrição"].apply(limpar_descricao_os)
 
-                df_ed = st.data_editor(df_prev, num_rows="dynamic", use_container_width=True)
+                df_ed = st.data_editor(
+                    df_prev, num_rows="dynamic", use_container_width=True,
+                    key=f"os_servicos_{assinatura_planilha}_{fp_sel}",
+                )
 
                 soma_total = df_ed["Valor"].apply(higienizar_valor_monetario_para_calculo).sum()
 
@@ -849,27 +888,52 @@ def _render_emissor_os_fragment():
 
 
 
-                if st.button("🚀 Preencher e Gerar Documento de OS", use_container_width=True):
+                # A sessão retém só o último documento e a assinatura de origem.
+                # Não reabilita rascunhos anteriores ao trocar as entradas.
+                rascunho = st.session_state.get("os_rascunho")
+                gerar = st.button("🚀 Preencher e Gerar Documento de OS", use_container_width=True)
+                if gerar or rascunho is not None:
+                    modelo_bytes = modelo_word.getvalue()
+                    linhas = df_ed.to_dict(orient="records")
+                    assinatura = _assinatura_os(
+                        assinatura_planilha, modelo_bytes, fp_sel, cliente_in, cidade_in,
+                        contato_in, linhas, soma_total,
+                    )
+                    if rascunho is not None and rascunho["assinatura"] != assinatura:
+                        st.session_state.pop("os_rascunho", None)
+                        st.session_state["_os_fontes_alteradas"] = True
+                        rascunho = None
+                    if gerar:
+                        st.session_state.pop("os_rascunho", None)
+                        rascunho = None
+                        try:
+                            buffer_docx = modificar_modelo_docx(
+                                modelo_bytes, fp_sel, cliente_in, cidade_in, contato_in,
+                                linhas, soma_total,
+                            )
+                        except Exception:
+                            _log.exception("Falha ao preencher o modelo de OS")
+                            st.error("Não consegui preencher esse modelo Word. Confira o arquivo .docx e tente novamente.")
+                        else:
+                            rascunho = {
+                                "assinatura": assinatura,
+                                "dados": buffer_docx.getvalue(),
+                                "valor": float(soma_total),
+                            }
+                            st.session_state["os_rascunho"] = rascunho
+                            st.session_state.pop("_os_fontes_alteradas", None)
+                            st.success("Ordem de serviço gerada com sucesso e pronta para arquivamento!")
 
-                    buffer_docx = modificar_modelo_docx(modelo_word.getvalue(), fp_sel, cliente_in, cidade_in, contato_in, df_ed.to_dict(orient="records"), soma_total)
+                if st.session_state.get("_os_fontes_alteradas"):
+                    st.info("Os dados da OS mudaram. Gere um novo documento para baixar ou salvar.")
 
-                    st.session_state.docx_atual_buffer = buffer_docx.getvalue()
-
-                    st.session_state.docx_atual_nome = f"{fp_sel} - OS.docx"
-
-                    st.session_state.docx_atual_valor = soma_total
-
-                    st.session_state.docx_atual_fp = fp_sel
-
-                    st.success("Ordem de serviço gerada com sucesso e pronta para arquivamento!")
-
-
-
-                if "docx_atual_buffer" in st.session_state and st.session_state.get("docx_atual_fp") == fp_sel:
-
-                    st.download_button("📥 Baixar Arquivo da OS (.docx)", data=st.session_state.docx_atual_buffer, file_name=st.session_state.docx_atual_nome, use_container_width=True)
-
-
+                if rascunho is not None:
+                    st.download_button(
+                        "📥 Baixar Arquivo da OS (.docx)", data=rascunho["dados"],
+                        file_name=f"{fp_sel} - OS.docx",
+                        mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                        key=f"os_baixar_{rascunho['assinatura']}", use_container_width=True,
+                    )
 
                     st.markdown("### 💾 Opção: Salvar e Destinar à Pasta Compartilhada do Cliente")
 
@@ -883,13 +947,17 @@ def _render_emissor_os_fragment():
 
 
 
-                    if st.button("💾 Armazenar Permanentemente na Pasta Virtual do Cliente", type="primary", use_container_width=True):
+                    if st.button(
+                        "💾 Armazenar Permanentemente na Pasta Virtual do Cliente",
+                        type="primary", use_container_width=True,
+                        key=f"os_arquivar_{rascunho['assinatura']}",
+                    ):
 
                         cursor.execute("INSERT OR IGNORE INTO clientes_fp (fp_codigo, cidade, contato) VALUES (?, '', '')", (str(fp_sel).strip().upper(),))
 
                         nome_custom = f"{fp_sel} - OS {m_os} {a_os}.docx"
 
-                        cursor.execute("INSERT INTO os_salvas (fp_codigo, mes_ano, nome_arquivo, dados_bytes, valor_total) VALUES (?, ?, ?, ?, ?)", (str(fp_sel).strip().upper(), periodo_chave_os, nome_custom, st.session_state.docx_atual_buffer, float(st.session_state.docx_atual_valor)))
+                        cursor.execute("INSERT INTO os_salvas (fp_codigo, mes_ano, nome_arquivo, dados_bytes, valor_total) VALUES (?, ?, ?, ?, ?)", (str(fp_sel).strip().upper(), periodo_chave_os, nome_custom, rascunho["dados"], rascunho["valor"]))
 
                         conn.commit()
 
