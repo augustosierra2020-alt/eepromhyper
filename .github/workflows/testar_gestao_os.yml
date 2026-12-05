@@ -17,8 +17,8 @@ jobs:
         run: pip install -r requirements.txt
       - name: Verificar sintaxe
         run: python -m py_compile views/gestao_os.py views/cadastro_clientes.py
-      - name: Testes de regressão faturamento FP
-        run: python -m unittest discover -s tests -p 'test_cobranca_por_arquivo.py' -v
+      - name: Testes de regressão faturamento FP e emissão de OS
+        run: python -m unittest discover -s tests -p 'test_*.py' -v
       - name: Verificar backup remoto do SQLite antes da implantação
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
